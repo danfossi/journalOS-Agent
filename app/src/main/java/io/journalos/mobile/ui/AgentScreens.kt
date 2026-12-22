@@ -270,7 +270,7 @@ private fun DashboardScaffold(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("JournalOS Agent v1.0.1") },
+                title = { Text("JournalOS Agent v1.0.2") },
                 actions = {
                     TextButton(onClick = viewModel::triggerManualSync) {
                         Icon(Icons.Default.Refresh, contentDescription = "Sync")

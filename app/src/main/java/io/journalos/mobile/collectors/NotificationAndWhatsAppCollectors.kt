@@ -74,6 +74,7 @@ object NotificationClassifier {
         // Ignore generic WhatsApp summary banners such as "24 messages from 3 chats"
         if (packageName in WHATSAPP_PACKAGES) {
             if (body.isBlank() || GENERIC_SUMMARY_REGEX.matches(body)) return null
+            if (NoiseFilter.isNoisyMessage(isSms = false, sender = title, body = body)) return null
             return ClassifiedNotification(
                 collectorId = "whatsapp_communications",
                 title = title,
@@ -98,6 +99,7 @@ object NotificationClassifier {
 
         if (packageName in MESSAGING_PACKAGES.keys) {
             if (body.isBlank()) return null
+            if (NoiseFilter.isNoisyMessage(isSms = false, sender = title, body = body)) return null
             return ClassifiedNotification(
                 collectorId = "messaging_notifications",
                 title = title,

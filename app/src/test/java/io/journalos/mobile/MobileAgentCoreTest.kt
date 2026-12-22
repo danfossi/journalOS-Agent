@@ -1,6 +1,8 @@
 package io.journalos.mobile
 
+import io.journalos.mobile.collectors.NoiseFilter
 import io.journalos.mobile.collectors.NotificationClassifier
+import org.junit.Assert.assertFalse
 import io.journalos.mobile.collectors.WhatsAppExportImporter
 import io.journalos.mobile.core.auth.CredentialStore
 import io.journalos.mobile.core.crypto.HashingUtils
@@ -133,5 +135,16 @@ class MobileAgentCoreTest {
         val decoded = json.decodeFromString<DataEnvelope<BatchSyncPayload>>(serverResponseJson)
         assertEquals("processed", decoded.data.status)
         assertEquals(listOf("sms:1024"), decoded.data.acceptedEventIds)
+    }
+
+    @Test
+    fun filtersOutOtpCarrierSpamAndUnknownShortCalls() {
+        assertTrue(NoiseFilter.isNoisyMessage(isSms = true, sender = "Nexi", body = "Il tuo codice di verifica OTP e' 482910. Non condividere questo codice."))
+        assertTrue(NoiseFilter.isNoisyMessage(isSms = true, sender = "Vodafone", body = "Hai 10 Giga residui prima del rinnovo della tua offerta."))
+        assertFalse(NoiseFilter.isNoisyMessage(isSms = true, sender = "Marco Rossi", body = "Stasera pizza alle 20:30 in centro?"))
+
+        assertTrue(NoiseFilter.isNoisyCall(contactName = "+390299887766", direction = "missed", durationSeconds = 0))
+        assertTrue(NoiseFilter.isNoisyCall(contactName = "Private Number", direction = "incoming", durationSeconds = 3))
+        assertFalse(NoiseFilter.isNoisyCall(contactName = "Nuria", direction = "incoming", durationSeconds = 180))
     }
 }

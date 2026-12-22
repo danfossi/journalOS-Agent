@@ -82,10 +82,12 @@ class SmsCollector : EvidenceCollector {
 
                 if (dateMs > maxDateMs) maxDateMs = dateMs
                 if (body.isBlank() && address.isBlank()) continue
+                if (NoiseFilter.isNoisyMessage(isSms = true, sender = address, body = body)) continue
 
                 val contactName = contactCache.getOrPut(address) {
                     ContactLookupHelper.resolveDisplayName(context, address)
                 } ?: address.ifBlank { "Unknown" }
+                if (NoiseFilter.isNoisyMessage(isSms = true, sender = contactName, body = body)) continue
 
                 val direction = if (smsType == Telephony.Sms.MESSAGE_TYPE_SENT) "outgoing" else "incoming"
 
@@ -182,6 +184,8 @@ class CallLogCollector : EvidenceCollector {
                     CallLog.Calls.MISSED_TYPE, CallLog.Calls.REJECTED_TYPE -> "missed"
                     else -> "incoming"
                 }
+
+                if (NoiseFilter.isNoisyCall(resolvedName, direction, durationSec)) continue
 
                 val payload = buildJsonObject {
                     put("contact_name", resolvedName)
