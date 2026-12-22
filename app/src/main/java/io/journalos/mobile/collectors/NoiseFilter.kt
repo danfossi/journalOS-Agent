@@ -15,12 +15,12 @@ object NoiseFilter {
     )
 
     private val OTP_REGEX = Regex(
-        """\b(otp|2fa|codice\s+(di\s+)?(verifica|sicurezza|accesso|conferma|autenticazione)|verification\s+code|security\s+code|one[- ]time\s+password|pin\s+temporaneo|non\s+condividere\s+(questo\s+)?codice|g-\d{5,8})\b""",
+        """(^<#>|\b(otp|2fa|codice\s+(di\s+)?(verifica|sicurezza|accesso|conferma|autenticazione)|il\s+tuo\s+codice(\s+[a-z0-9]+){0,2}\s*(:|è|e')\s*\d{4,8}|verification\s+code|security\s+code|one[- ]time\s+password|pin\s+temporaneo|non\s+condividere\s+(questo\s+)?codice|non\s+condividerlo\s+mai|g-\d{5,8})\b)""",
         RegexOption.IGNORE_CASE,
     )
 
     private val CARRIER_PROMO_REGEX = Regex(
-        """\b(giga\s+residui|rinnovo\s+della\s+tua\s+offerta|traffico\s+insufficiente|ti\s+ho\s+cercato|lo\s+sai\s+di\s+tim|chiamami\s+ora|segreteria\s+telefonica|disiscriviti|unsubscribe|pacco\s+in\s+consegna)\b""",
+        """\b(giga\s+residui|rinnovo\s+della\s+tua\s+offerta|traffico\s+insufficiente|ti\s+ho\s+cercato|ho\s+chiamato\s+alle\s+\d{1,2}:\d{2}|per\s+essere\s+sempre\s+raggiungibile|lo\s+sai\s+di\s+tim|chiamami\s+ora|segreteria\s+telefonica|disiscriviti|unsubscribe|pacco\s+in\s+consegna)\b""",
         RegexOption.IGNORE_CASE,
     )
 
