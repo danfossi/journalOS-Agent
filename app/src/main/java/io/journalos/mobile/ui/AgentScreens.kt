@@ -1,13 +1,19 @@
 package io.journalos.mobile.ui
 
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -21,11 +27,12 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.List
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -51,6 +58,8 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -64,11 +73,17 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.health.connect.client.HealthConnectClient
 import androidx.health.connect.client.PermissionController
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.journalos.mobile.collectors.CollectorCatalog
 import io.journalos.mobile.collectors.CollectorSpec
 import io.journalos.mobile.collectors.HealthConnectCollector
+import io.journalos.mobile.collectors.JournalNotificationListenerService
 import io.journalos.mobile.collectors.SpecialPermissionKind
 import io.journalos.mobile.core.db.CollectorCheckpointEntity
 import io.journalos.mobile.core.db.SyncLogEntity
@@ -255,7 +270,7 @@ private fun DashboardScaffold(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("JournalOS Agent") },
+                title = { Text("JournalOS Agent v1.0.1") },
                 actions = {
                     TextButton(onClick = viewModel::triggerManualSync) {
                         Icon(Icons.Default.Refresh, contentDescription = "Sync")
@@ -281,7 +296,7 @@ private fun DashboardScaffold(
                 NavigationBarItem(
                     selected = selectedTab == 2,
                     onClick = { selectedTab = 2 },
-                    icon = { Icon(Icons.Default.List, contentDescription = null) },
+                    icon = { Icon(Icons.AutoMirrored.Filled.List, contentDescription = null) },
                     label = { Text("Log") },
                 )
             }
@@ -417,17 +432,50 @@ private fun MetricCard(label: String, value: String, modifier: Modifier = Modifi
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun CollectorsConfigTab(viewModel: AgentViewModel) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val checkpoints by viewModel.checkpoints.collectAsStateWithLifecycle()
     val enabledVersion by viewModel.collectorEnabledVersion.collectAsStateWithLifecycle()
+
     var permissionRefreshTick by remember { mutableIntStateOf(0) }
+    var healthConnectGranted by remember { mutableStateOf(false) }
+    var showRestrictedGuideDialog by remember { mutableStateOf(false) }
+
+    // Re-evaluate all Android & Xiaomi HyperOS permissions automatically every time user returns from Settings!
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                permissionRefreshTick++
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    LaunchedEffect(permissionRefreshTick) {
+        healthConnectGranted = runCatching {
+            if (HealthConnectCollector.isAvailable(context)) {
+                HealthConnectClient.getOrCreate(context)
+                    .permissionController
+                    .getGrantedPermissions()
+                    .isNotEmpty()
+            } else {
+                false
+            }
+        }.getOrDefault(false)
+    }
 
     val runtimePermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions(),
-    ) {
+    ) { resultMap ->
         permissionRefreshTick++
+        if (resultMap.values.any { !it }) {
+            // Android 13+ / Xiaomi HyperOS silently denies READ_SMS when Restricted Settings or MIUI Other Permissions block it
+            showRestrictedGuideDialog = true
+        }
     }
 
     val healthPermLauncher = rememberLauncherForActivityResult(
@@ -436,18 +484,106 @@ private fun CollectorsConfigTab(viewModel: AgentViewModel) {
         permissionRefreshTick++
     }
 
+    if (showRestrictedGuideDialog) {
+        AlertDialog(
+            onDismissRequest = { showRestrictedGuideDialog = false },
+            title = { Text("Sblocco Permessi su Xiaomi / Android 13+") },
+            text = {
+                Text(
+                    "Su Xiaomi HyperOS / MIUI e Android 13+, gli APK installati fuori dal Play Store richiedono lo sblocco manuale:\n\n" +
+                        "1. Tocca 'Apri Info App' qui sotto.\n" +
+                        "2. Scorri TUTTO IN FONDO alla schermata Info App e attiva 'Consenti impostazioni limitate' (accetta il timer di 10 secondi di Xiaomi).\n" +
+                        "3. Per gli SMS su Xiaomi: apri sia 'Autorizzazioni app -> SMS -> Consenti' sia 'Altre autorizzazioni -> Leggi SMS -> Consenti sempre'.\n" +
+                        "4. Torna qui per abilitare Accesso Notifiche (WhatsApp/Pagamenti) e Accesso Utilizzo (Screen Time).",
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showRestrictedGuideDialog = false
+                        openAppDetailsSettings(context)
+                    },
+                ) {
+                    Text("Apri Info App")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRestrictedGuideDialog = false }) {
+                    Text("Chiudi")
+                }
+            },
+        )
+    }
+
     val checkpointMap: Map<String, CollectorCheckpointEntity> = remember(checkpoints) {
         checkpoints.associateBy { it.collectorId }
+    }
+
+    val smsGranted = remember(permissionRefreshTick) {
+        ContextCompat.checkSelfPermission(context, android.Manifest.permission.READ_SMS) == PackageManager.PERMISSION_GRANTED
+    }
+    val notifGranted = remember(permissionRefreshTick) {
+        CollectorCatalog.isNotificationListenerEnabled(context)
+    }
+    val usageGranted = remember(permissionRefreshTick) {
+        CollectorCatalog.hasUsageStatsPermission(context)
     }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
+        if (!smsGranted || !notifGranted || !usageGranted) {
+            item(key = "xiaomi_restricted_helper") {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = "Sblocco Rapido Xiaomi HyperOS / Android 13+",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Text(
+                            text = "• Passo 1: Apri 'Info App', scorri fino in fondo e attiva 'Consenti impostazioni limitate' (su Xiaomi abilita anche 'Altre autorizzazioni -> Leggi SMS').\n" +
+                                "• Passo 2: Attiva 'Accesso Notifiche' (vale per WhatsApp, Messaggistica e Pagamenti) e 'Accesso Utilizzo' (Screen Time) confermando l'avviso di 10s.",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Button(onClick = { openAppDetailsSettings(context) }) {
+                                Text("1. Info App & SMS")
+                            }
+                            if (!notifGranted) {
+                                OutlinedButton(onClick = { openNotificationListenerSettings(context) }) {
+                                    Text("2. Accesso Notifiche")
+                                }
+                            }
+                            if (!usageGranted) {
+                                OutlinedButton(onClick = { openUsageAccessSettings(context) }) {
+                                    Text("3. Screen Time")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         items(CollectorCatalog.ALL_SPECS, key = { it.id }) { spec ->
             val enabled = remember(enabledVersion, spec.id) { viewModel.isCollectorEnabled(spec.id) }
-            val permitted = remember(permissionRefreshTick, spec.id) {
-                CollectorCatalog.isSpecPermitted(context, spec)
+            val permitted = remember(permissionRefreshTick, healthConnectGranted, spec.id) {
+                if (spec.specialPermission == SpecialPermissionKind.HEALTH_CONNECT) {
+                    healthConnectGranted
+                } else {
+                    CollectorCatalog.isSpecPermitted(context, spec)
+                }
             }
             val cp = checkpointMap[spec.id]
 
@@ -480,6 +616,7 @@ private fun CollectorsConfigTab(viewModel: AgentViewModel) {
                                     spec = spec,
                                     launchRuntime = { perms -> runtimePermLauncher.launch(perms.toTypedArray()) },
                                     launchHealth = { healthPermLauncher.launch(HealthConnectCollector.REQUIRED_PERMISSIONS) },
+                                    onShowRestrictedHelp = { showRestrictedGuideDialog = true },
                                 )
                             },
                             label = {
@@ -514,27 +651,66 @@ private fun CollectorsConfigTab(viewModel: AgentViewModel) {
     }
 }
 
+private fun openAppDetailsSettings(context: Context) {
+    val intent = Intent(
+        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+        Uri.fromParts("package", context.packageName, null),
+    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    runCatching { context.startActivity(intent) }
+}
+
+private fun openNotificationListenerSettings(context: Context) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        val cn = ComponentName(context, JournalNotificationListenerService::class.java)
+        val detailIntent = Intent(Settings.ACTION_NOTIFICATION_LISTENER_DETAIL_SETTINGS).apply {
+            putExtra(Settings.EXTRA_NOTIFICATION_LISTENER_COMPONENT_NAME, cn.flattenToString())
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        if (runCatching { context.startActivity(detailIntent) }.isSuccess) {
+            return
+        }
+    }
+    val fallback = Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    runCatching { context.startActivity(fallback) }
+}
+
+private fun openUsageAccessSettings(context: Context) {
+    val pkgIntent = Intent(
+        Settings.ACTION_USAGE_ACCESS_SETTINGS,
+        Uri.fromParts("package", context.packageName, null),
+    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    if (runCatching { context.startActivity(pkgIntent) }.isFailure) {
+        val fallback = Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        runCatching { context.startActivity(fallback) }
+    }
+}
+
 private fun requestPermissionForSpec(
     context: Context,
     spec: CollectorSpec,
     launchRuntime: (List<String>) -> Unit,
     launchHealth: () -> Unit,
+    onShowRestrictedHelp: () -> Unit,
 ) {
     when (spec.specialPermission) {
-        SpecialPermissionKind.USAGE_STATS -> {
-            context.startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-        }
-        SpecialPermissionKind.NOTIFICATION_LISTENER -> {
-            context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-        }
+        SpecialPermissionKind.USAGE_STATS -> openUsageAccessSettings(context)
+        SpecialPermissionKind.NOTIFICATION_LISTENER -> openNotificationListenerSettings(context)
         SpecialPermissionKind.HEALTH_CONNECT -> {
             if (HealthConnectCollector.isAvailable(context)) {
                 launchHealth()
+            } else {
+                val marketIntent = Intent(
+                    Intent.ACTION_VIEW,
+                    Uri.parse("https://play.google.com/store/apps/details?id=com.google.android.apps.healthdata"),
+                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                runCatching { context.startActivity(marketIntent) }
             }
         }
         SpecialPermissionKind.NONE -> {
             if (spec.runtimePermissions.isNotEmpty()) {
                 launchRuntime(spec.runtimePermissions)
+            } else {
+                onShowRestrictedHelp()
             }
         }
     }
