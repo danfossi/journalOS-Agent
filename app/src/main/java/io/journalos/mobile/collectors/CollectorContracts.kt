@@ -110,11 +110,64 @@ object CollectorCatalog {
         CollectorSpec(
             id = "financial_notifications",
             titleIt = "Notifiche Pagamenti & Banche",
-            descriptionIt = "Avvisi carte/banche salvati come transazioni non verificate",
+            descriptionIt = "Avvisi carte/banche salvati come transazioni non verificate e acquisti",
+            specialPermission = SpecialPermissionKind.NOTIFICATION_LISTENER,
+            isEventDriven = true,
+        ),
+        CollectorSpec(
+            id = "steps_and_pedometer",
+            titleIt = "Passi, Distanza & Calorie (Contapassi)",
+            descriptionIt = "Contapassi hardware nativo + Health Connect (funziona anche senza smartwatch)",
+            runtimePermissions = activityRecognitionPermissions(),
+        ),
+        CollectorSpec(
+            id = "activity_recognition",
+            titleIt = "Riconoscimento Mobilità",
+            descriptionIt = "Rilevamento camminata, corsa, bici e auto da sensori e velocità GPS",
+            runtimePermissions = activityRecognitionPermissions(),
+        ),
+        CollectorSpec(
+            id = "device_routine",
+            titleIt = "Sveglia, Bedtime & Routine Giorno",
+            descriptionIt = "Prima/ultima interazione col telefono, sblocchi, ore sonno stimate e day type",
+            specialPermission = SpecialPermissionKind.USAGE_STATS,
+        ),
+        CollectorSpec(
+            id = "weather_context",
+            titleIt = "Meteo Locale & Ore di Luce",
+            descriptionIt = "Meteo reale giornaliero (ultimi 14g) via Open-Meteo dalla posizione GPS",
+            runtimePermissions = listOf(Manifest.permission.ACCESS_COARSE_LOCATION),
+        ),
+        CollectorSpec(
+            id = "wifi_and_bluetooth_context",
+            titleIt = "Contesto Wi-Fi & Bluetooth Auto",
+            descriptionIt = "Rete attiva (Wi-Fi/cellulare) e dispositivi BT collegati (auto/cuffie)",
+            runtimePermissions = bluetoothPermissionsForSdk(),
+        ),
+        CollectorSpec(
+            id = "media_playback_notifications",
+            titleIt = "Musica, Podcast & Video Ascoltati",
+            descriptionIt = "Cattura tracce Spotify, YouTube Music, Audible, Pocket Casts e Netflix",
             specialPermission = SpecialPermissionKind.NOTIFICATION_LISTENER,
             isEventDriven = true,
         ),
     )
+
+    fun activityRecognitionPermissions(): List<String> {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            listOf(Manifest.permission.ACTIVITY_RECOGNITION)
+        } else {
+            emptyList()
+        }
+    }
+
+    fun bluetoothPermissionsForSdk(): List<String> {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            listOf(Manifest.permission.BLUETOOTH_CONNECT)
+        } else {
+            emptyList()
+        }
+    }
 
     fun mediaPermissionsForSdk(): List<String> {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {

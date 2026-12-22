@@ -263,3 +263,21 @@ data class DiagnosticRequest(
     @SerialName("reported_at")
     val reportedAt: String? = null,
 )
+
+@Serializable
+data class WebSessionRequest(
+    val section: String = "today",
+)
+
+@Serializable
+data class WebSessionPayload(
+    @SerialName("login_url")
+    val loginUrl: String,
+    @SerialName("target_url")
+    val targetUrl: String,
+    @SerialName("journal_slug")
+    val journalSlug: String,
+    @SerialName("expires_at")
+    val expiresAt: String? = null,
+    val sections: Map<String, String> = emptyMap(),
+)

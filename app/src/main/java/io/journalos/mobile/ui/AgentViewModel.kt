@@ -8,6 +8,8 @@ import androidx.lifecycle.viewModelScope
 import io.journalos.mobile.BuildConfig
 import io.journalos.mobile.JournalOsApplication
 import io.journalos.mobile.collectors.CollectorCatalog
+import io.journalos.mobile.collectors.TodayTelemetryHelper
+import io.journalos.mobile.collectors.TodayTelemetrySnapshot
 import io.journalos.mobile.collectors.WhatsAppExportImporter
 import io.journalos.mobile.core.auth.PairingSnapshot
 import io.journalos.mobile.core.db.CollectorCheckpointEntity
@@ -17,6 +19,7 @@ import io.journalos.mobile.core.network.ApiResult
 import io.journalos.mobile.core.network.CollectorRuleDto
 import io.journalos.mobile.core.network.RegisterDeviceRequest
 import io.journalos.mobile.core.network.UpdateDeviceRequest
+import io.journalos.mobile.core.network.WebSessionPayload
 import io.journalos.mobile.sync.SyncScheduler
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -54,6 +57,44 @@ class AgentViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _collectorEnabledVersion = MutableStateFlow(0)
     val collectorEnabledVersion: StateFlow<Int> = _collectorEnabledVersion.asStateFlow()
+
+    private val _todayTelemetry = MutableStateFlow(TodayTelemetryHelper.readSnapshot(application))
+    val todayTelemetry: StateFlow<TodayTelemetrySnapshot> = _todayTelemetry.asStateFlow()
+
+    private val _webSession = MutableStateFlow<WebSessionPayload?>(null)
+    val webSession: StateFlow<WebSessionPayload?> = _webSession.asStateFlow()
+
+    private val _isLoadingWebSession = MutableStateFlow(false)
+    val isLoadingWebSession: StateFlow<Boolean> = _isLoadingWebSession.asStateFlow()
+
+    fun refreshTodayTelemetry() {
+        _todayTelemetry.value = TodayTelemetryHelper.readSnapshot(app)
+    }
+
+    fun requestWebSession(section: String = "today", onLoaded: (String) -> Unit = {}) {
+        viewModelScope.launch {
+            _isLoadingWebSession.value = true
+            try {
+                when (val res = app.apiClient.createWebSession(section)) {
+                    is ApiResult.Success -> {
+                        _webSession.value = res.data
+                        onLoaded(res.data.loginUrl)
+                    }
+                    is ApiResult.DeviceRevoked -> {
+                        _bannerMessage.value = "Dispositivo revocato sul server."
+                    }
+                    is ApiResult.NetworkError -> {
+                        _bannerMessage.value = "Server JournalOS non raggiungibile: ${res.message}"
+                    }
+                    else -> {
+                        _bannerMessage.value = "Impossibile aprire la sessione JournalOS."
+                    }
+                }
+            } finally {
+                _isLoadingWebSession.value = false
+            }
+        }
+    }
 
     fun dismissBanner() {
         _bannerMessage.value = null
@@ -207,6 +248,7 @@ class AgentViewModel(application: Application) : AndroidViewModel(application) {
     fun triggerManualSync() {
         viewModelScope.launch {
             app.syncEngine.runFullCycle(trigger = "manual_ui")
+            refreshTodayTelemetry()
         }
     }
 

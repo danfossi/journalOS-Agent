@@ -9,12 +9,14 @@ import androidx.core.content.ContextCompat
 import androidx.exifinterface.media.ExifInterface
 import androidx.health.connect.client.HealthConnectClient
 import androidx.health.connect.client.permission.HealthPermission
+import androidx.health.connect.client.records.DistanceRecord
 import androidx.health.connect.client.records.ExerciseSessionRecord
 import androidx.health.connect.client.records.HeartRateRecord
 import androidx.health.connect.client.records.HeartRateVariabilityRmssdRecord
 import androidx.health.connect.client.records.HydrationRecord
 import androidx.health.connect.client.records.SleepSessionRecord
 import androidx.health.connect.client.records.StepsRecord
+import androidx.health.connect.client.records.TotalCaloriesBurnedRecord
 import androidx.health.connect.client.records.WeightRecord
 import androidx.health.connect.client.request.ReadRecordsRequest
 import androidx.health.connect.client.time.TimeRangeFilter
@@ -183,6 +185,82 @@ class HealthConnectCollector : EvidenceCollector {
             }
         }
 
+        if (granted.contains(HealthPermission.getReadPermission(DistanceRecord::class))) {
+            val distances = client.readRecords(ReadRecordsRequest(DistanceRecord::class, filter)).records
+            distances.groupBy { it.endTime.atZone(zone).toLocalDate() }.forEach { (date, recs) ->
+                val totalKm = Math.round(recs.sumOf { it.distance.inKilometers } * 100.0) / 100.0
+                if (totalKm <= 0.0) return@forEach
+                val latestMs = recs.maxOf { it.endTime.toEpochMilli() }
+                val payload = buildJsonObject {
+                    put("logical_date", date.toString())
+                    put("record_type", "metric")
+                    put("metric_type", "walking_distance")
+                    put("value", totalKm)
+                    put("unit", "km")
+                }
+                items.add(
+                    CollectorCatalog.buildEntity(
+                        eventId = "hc:dist:$date:$totalKm",
+                        collectorId = spec.id,
+                        acquisitionMethod = "health_connect_api",
+                        occurredAtMs = latestMs,
+                        payload = payload,
+                    ),
+                )
+            }
+        }
+
+        if (granted.contains(HealthPermission.getReadPermission(TotalCaloriesBurnedRecord::class))) {
+            val cals = client.readRecords(ReadRecordsRequest(TotalCaloriesBurnedRecord::class, filter)).records
+            cals.groupBy { it.endTime.atZone(zone).toLocalDate() }.forEach { (date, recs) ->
+                val totalKcal = Math.round(recs.sumOf { it.energy.inKilocalories }).toDouble()
+                if (totalKcal <= 0.0) return@forEach
+                val latestMs = recs.maxOf { it.endTime.toEpochMilli() }
+                val payload = buildJsonObject {
+                    put("logical_date", date.toString())
+                    put("record_type", "metric")
+                    put("metric_type", "active_calories")
+                    put("value", totalKcal)
+                    put("unit", "kcal")
+                }
+                items.add(
+                    CollectorCatalog.buildEntity(
+                        eventId = "hc:kcal:$date:${totalKcal.toInt()}",
+                        collectorId = spec.id,
+                        acquisitionMethod = "health_connect_api",
+                        occurredAtMs = latestMs,
+                        payload = payload,
+                    ),
+                )
+            }
+        }
+
+        if (granted.contains(HealthPermission.getReadPermission(HeartRateRecord::class))) {
+            val hrs = client.readRecords(ReadRecordsRequest(HeartRateRecord::class, filter)).records
+            hrs.groupBy { it.endTime.atZone(zone).toLocalDate() }.forEach { (date, recs) ->
+                val allBpm = recs.flatMap { r -> r.samples.map { it.beatsPerMinute } }
+                if (allBpm.isEmpty()) return@forEach
+                val minBpm = allBpm.minOrNull() ?: return@forEach
+                val latestMs = recs.maxOf { it.endTime.toEpochMilli() }
+                val payload = buildJsonObject {
+                    put("logical_date", date.toString())
+                    put("record_type", "metric")
+                    put("metric_type", "resting_heart_rate")
+                    put("value", minBpm.toDouble())
+                    put("unit", "bpm")
+                }
+                items.add(
+                    CollectorCatalog.buildEntity(
+                        eventId = "hc:hr:$date:$minBpm",
+                        collectorId = spec.id,
+                        acquisitionMethod = "health_connect_api",
+                        occurredAtMs = latestMs,
+                        payload = payload,
+                    ),
+                )
+            }
+        }
+
         return CollectorRunResult(
             collectorId = spec.id,
             items = items,
@@ -214,6 +292,8 @@ class HealthConnectCollector : EvidenceCollector {
             HealthPermission.getReadPermission(SleepSessionRecord::class),
             HealthPermission.getReadPermission(ExerciseSessionRecord::class),
             HealthPermission.getReadPermission(StepsRecord::class),
+            HealthPermission.getReadPermission(DistanceRecord::class),
+            HealthPermission.getReadPermission(TotalCaloriesBurnedRecord::class),
             HealthPermission.getReadPermission(HeartRateRecord::class),
             HealthPermission.getReadPermission(HeartRateVariabilityRmssdRecord::class),
             HealthPermission.getReadPermission(WeightRecord::class),
@@ -319,11 +399,70 @@ class PersonalMediaCollector : EvidenceCollector {
             }
         }
 
+        val vidProjection = arrayOf(
+            MediaStore.Video.Media._ID,
+            MediaStore.Video.Media.DISPLAY_NAME,
+            MediaStore.Video.Media.MIME_TYPE,
+            MediaStore.Video.Media.SIZE,
+            MediaStore.Video.Media.DATE_TAKEN,
+            MediaStore.Video.Media.DATE_ADDED,
+            MediaStore.Video.Media.DURATION,
+        )
+
+        context.contentResolver.query(
+            MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+            vidProjection,
+            "${MediaStore.Video.Media.DATE_ADDED} > ?",
+            arrayOf(sinceSec.toString()),
+            "${MediaStore.Video.Media.DATE_ADDED} ASC",
+        )?.use { cursor ->
+            val idxId = cursor.getColumnIndexOrThrow(MediaStore.Video.Media._ID)
+            val idxName = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DISPLAY_NAME)
+            val idxMime = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.MIME_TYPE)
+            val idxSize = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.SIZE)
+            val idxTaken = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DATE_TAKEN)
+            val idxAdded = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DATE_ADDED)
+            val idxDur = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DURATION)
+
+            var count = 0
+            while (cursor.moveToNext() && count < 80) {
+                count++
+                val mediaId = cursor.getLong(idxId)
+                val name = cursor.getString(idxName)?.trim().orEmpty()
+                val mime = cursor.getString(idxMime)?.trim() ?: "video/mp4"
+                val size = cursor.getLong(idxSize)
+                val dateAddedSec = cursor.getLong(idxAdded)
+                val dateTakenMs = cursor.getLong(idxTaken).takeIf { it > 0L } ?: (dateAddedSec * 1000L)
+                val durSec = (cursor.getLong(idxDur) / 1000L).toInt()
+                if (dateAddedSec > maxDateAddedSec) maxDateAddedSec = dateAddedSec
+
+                val payload = buildJsonObject {
+                    put("filename", name)
+                    put("mime_type", mime)
+                    put("size_bytes", size)
+                    put("duration_seconds", durSec)
+                    put("summary", "Video $name (${durSec}s)")
+                }
+
+                items.add(
+                    CollectorCatalog.buildEntity(
+                        eventId = "media:vid:$mediaId",
+                        collectorId = spec.id,
+                        acquisitionMethod = "media_store",
+                        occurredAtMs = dateTakenMs,
+                        payload = payload,
+                        completenessLevel = "complete",
+                        confidence = 0.95,
+                    ),
+                )
+            }
+        }
+
         return CollectorRunResult(
             collectorId = spec.id,
             items = items,
             nextCursor = maxDateAddedSec.toString(),
-            summary = "Media EXIF indicizzati: ${items.size}",
+            summary = "Media EXIF/video indicizzati: ${items.size}",
         )
     }
 

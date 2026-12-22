@@ -82,12 +82,32 @@ class CalendarCollector : EvidenceCollector {
                     latestCapturedBegin = beginMs
                 }
 
+                val attendees = mutableListOf<String>()
+                runCatching {
+                    context.contentResolver.query(
+                        CalendarContract.Attendees.CONTENT_URI,
+                        arrayOf(CalendarContract.Attendees.ATTENDEE_NAME, CalendarContract.Attendees.ATTENDEE_EMAIL),
+                        "${CalendarContract.Attendees.EVENT_ID} = ?",
+                        arrayOf(eventId.toString()),
+                        null,
+                    )?.use { ac ->
+                        while (ac.moveToNext() && attendees.size < 10) {
+                            val aName = ac.getString(0)?.trim().takeIf { !it.isNullOrBlank() }
+                                ?: ac.getString(1)?.substringBefore("@")?.trim()
+                            if (!aName.isNullOrBlank()) attendees.add(aName)
+                        }
+                    }
+                }
+
                 val payload = buildJsonObject {
                     put("title", title)
                     if (desc.isNotBlank()) put("description", desc.take(600))
                     if (location.isNotBlank()) put("location", location)
+                    if (attendees.isNotEmpty()) {
+                        put("attendees", kotlinx.serialization.json.JsonArray(attendees.distinct().map { kotlinx.serialization.json.JsonPrimitive(it) }))
+                    }
                     put("duration_minutes", durationMins)
-                    put("event_type", "meeting")
+                    put("event_type", if (title.lowercase().contains("ferie") || title.lowercase().contains("vacanza")) "vacation" else "meeting")
                     put("attendance_confirmed", beginMs <= nowMs)
                 }
 
@@ -155,6 +175,9 @@ class AppUsageCollector : EvidenceCollector {
                 var gamingMins = 0
                 var musicMins = 0
                 var videoMins = 0
+                var workMins = 0
+                var readingMins = 0
+                var navMins = 0
 
                 perPackageMins.forEach { (pkg, mins) ->
                     val lower = pkg.lowercase()
@@ -162,7 +185,24 @@ class AppUsageCollector : EvidenceCollector {
                         SOCIAL_PKGS.any { lower.contains(it) } -> socialMins += mins
                         MUSIC_PKGS.any { lower.contains(it) } -> musicMins += mins
                         VIDEO_PKGS.any { lower.contains(it) } -> videoMins += mins
+                        WORK_PKGS.any { lower.contains(it) } -> workMins += mins
+                        READING_PKGS.any { lower.contains(it) } -> readingMins += mins
+                        NAV_PKGS.any { lower.contains(it) } -> navMins += mins
                         lower.contains("game") || lower.contains("supercell") || lower.contains("riot") -> gamingMins += mins
+                    }
+                }
+
+                val routine = DeviceRoutineCollector.computeRoutineForLogicalDay(
+                    usm = usm,
+                    day = day,
+                    zone = zone,
+                    hhMm = java.time.format.DateTimeFormatter.ofPattern("HH:mm").withZone(zone),
+                )
+
+                if (day == today) {
+                    TodayTelemetryHelper.updateScreenTime(context, totalMins)
+                    if (routine != null) {
+                        TodayTelemetryHelper.updateRoutine(context, routine.wakeUpTime, routine.bedtime, routine.unlockCount)
                     }
                 }
 
@@ -174,13 +214,20 @@ class AppUsageCollector : EvidenceCollector {
                 }
 
                 val payload = buildJsonObject {
+                    put("logical_date", day.toString())
                     put("screen_time_minutes", totalMins)
                     put("social_media_minutes", socialMins.coerceAtMost(1440))
                     put("gaming_minutes", gamingMins.coerceAtMost(1440))
                     put("music_minutes", musicMins.coerceAtMost(1440))
                     put("video_minutes", videoMins.coerceAtMost(1440))
+                    put("work_apps_minutes", workMins.coerceAtMost(1440))
+                    put("reading_apps_minutes", readingMins.coerceAtMost(1440))
+                    put("navigation_minutes", navMins.coerceAtMost(1440))
+                    routine?.wakeUpTime?.let { put("wake_up_time", it) }
+                    routine?.bedtime?.let { put("bedtime", it) }
+                    routine?.let { put("unlock_count", it.unlockCount) }
                     put("app_usage", topAppsJson)
-                    put("summary", "Screen time ${day}: ${totalMins} min")
+                    put("summary", "Screen time $day: $totalMins min" + (routine?.wakeUpTime?.let { " • sveglia $it" } ?: ""))
                 }
 
                 val stampSuffix = if (day == today) ":h${System.currentTimeMillis() / 3_600_000L}" else ""
@@ -211,8 +258,11 @@ class AppUsageCollector : EvidenceCollector {
 
     companion object {
         private val SOCIAL_PKGS = listOf("instagram", "facebook", "tiktok", "twitter", "reddit", "threads", "linkedin")
-        private val MUSIC_PKGS = listOf("spotify", "music", "deezer", "tidal", "soundcloud")
+        private val MUSIC_PKGS = listOf("spotify", "music", "deezer", "tidal", "soundcloud", "audible", "pocketcasts")
         private val VIDEO_PKGS = listOf("youtube", "netflix", "primevideo", "disney", "twitch", "plex")
+        private val WORK_PKGS = listOf("slack", "teams", "outlook", "gmail", "docs", "sheets", "termius", "authenticator", "notion", "jira", "github")
+        private val READING_PKGS = listOf("kindle", "kobo", "readera", "medium", "substack", "wikipedia", "pocket", "epub")
+        private val NAV_PKGS = listOf("apps.maps", "waze", "android.auto", "projection.gearhead")
     }
 }
 
@@ -250,6 +300,7 @@ class LocationCollector : EvidenceCollector {
         }
 
         val placeName = resolvePlaceName(context, location.latitude, location.longitude)
+        TodayTelemetryHelper.saveLastLocation(context, location.latitude, location.longitude, placeName)
         val bucket15Min = location.time / (15L * 60_000L)
 
         val payload = buildJsonObject {

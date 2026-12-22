@@ -1,5 +1,6 @@
 package io.journalos.mobile.ui
 
+import android.annotation.SuppressLint
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -7,10 +8,18 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import android.webkit.CookieManager
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -28,6 +37,8 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.List
+import androidx.compose.material.icons.automirrored.filled.MenuBook
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
@@ -68,6 +79,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -270,7 +282,7 @@ private fun DashboardScaffold(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("JournalOS Agent v1.0.2") },
+                title = { Text("JournalOS v1.1.0") },
                 actions = {
                     TextButton(onClick = viewModel::triggerManualSync) {
                         Icon(Icons.Default.Refresh, contentDescription = "Sync")
@@ -284,18 +296,27 @@ private fun DashboardScaffold(
                 NavigationBarItem(
                     selected = selectedTab == 0,
                     onClick = { selectedTab = 0 },
-                    icon = { Icon(Icons.Default.CheckCircle, contentDescription = null) },
-                    label = { Text("Stato & Sync") },
+                    icon = { Icon(Icons.AutoMirrored.Filled.MenuBook, contentDescription = null) },
+                    label = { Text("Diario") },
                 )
                 NavigationBarItem(
                     selected = selectedTab == 1,
-                    onClick = { selectedTab = 1 },
-                    icon = { Icon(Icons.Default.Settings, contentDescription = null) },
-                    label = { Text("Collector") },
+                    onClick = {
+                        viewModel.refreshTodayTelemetry()
+                        selectedTab = 1
+                    },
+                    icon = { Icon(Icons.Default.CheckCircle, contentDescription = null) },
+                    label = { Text("Sync") },
                 )
                 NavigationBarItem(
                     selected = selectedTab == 2,
                     onClick = { selectedTab = 2 },
+                    icon = { Icon(Icons.Default.Settings, contentDescription = null) },
+                    label = { Text("Connector") },
+                )
+                NavigationBarItem(
+                    selected = selectedTab == 3,
+                    onClick = { selectedTab = 3 },
                     icon = { Icon(Icons.AutoMirrored.Filled.List, contentDescription = null) },
                     label = { Text("Log") },
                 )
@@ -306,17 +327,160 @@ private fun DashboardScaffold(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .padding(horizontal = 16.dp, vertical = 8.dp),
+                .padding(horizontal = if (selectedTab == 0) 6.dp else 16.dp, vertical = 6.dp),
         ) {
             if (!bannerMessage.isNullOrBlank()) {
                 BannerCard(message = bannerMessage, onDismiss = viewModel::dismissBanner)
-                Spacer(modifier = Modifier.height(8.dp))
+                Spacer(modifier = Modifier.height(6.dp))
             }
 
             when (selectedTab) {
-                0 -> StatusOverviewTab(viewModel)
-                1 -> CollectorsConfigTab(viewModel)
-                2 -> LogsAndDiagnosticsTab(viewModel)
+                0 -> JournalOsPortalTab(viewModel)
+                1 -> StatusOverviewTab(viewModel)
+                2 -> CollectorsConfigTab(viewModel)
+                3 -> LogsAndDiagnosticsTab(viewModel)
+            }
+        }
+    }
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+private fun JournalOsPortalTab(viewModel: AgentViewModel) {
+    val context = LocalContext.current
+    val pairing by viewModel.pairingState.collectAsStateWithLifecycle()
+    val webSession by viewModel.webSession.collectAsStateWithLifecycle()
+    val isLoadingSession by viewModel.isLoadingWebSession.collectAsStateWithLifecycle()
+
+    val sections = remember {
+        listOf(
+            "today" to "Oggi",
+            "syntheses" to "Review AI",
+            "timeline" to "Timeline",
+            "analytics" to "Analytics",
+            "intelligence" to "Intelligence",
+            "search" to "Ricerca",
+            "graph" to "Grafo",
+            "reports" to "Report",
+            "goals" to "Obiettivi",
+            "finance" to "Finanza",
+        )
+    }
+
+    var selectedSection by remember { mutableStateOf("today") }
+    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var canGoBack by remember { mutableStateOf(false) }
+    var hasAuthenticatedSession by remember { mutableStateOf(false) }
+
+    BackHandler(enabled = canGoBack) {
+        webViewRef?.goBack()
+    }
+
+    LaunchedEffect(Unit) {
+        if (!hasAuthenticatedSession) {
+            viewModel.requestWebSession(selectedSection) { loginUrl ->
+                hasAuthenticatedSession = true
+                webViewRef?.loadUrl(loginUrl)
+            }
+        }
+    }
+
+    Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            sections.forEach { (key, label) ->
+                FilterChip(
+                    selected = selectedSection == key,
+                    onClick = {
+                        selectedSection = key
+                        val directUrl = webSession?.sections?.get(key)
+                        if (hasAuthenticatedSession && !directUrl.isNullOrBlank()) {
+                            webViewRef?.loadUrl(directUrl)
+                        } else {
+                            viewModel.requestWebSession(key) { loginUrl ->
+                                hasAuthenticatedSession = true
+                                webViewRef?.loadUrl(loginUrl)
+                            }
+                        }
+                    },
+                    label = { Text(label) },
+                )
+            }
+
+            AssistChip(
+                onClick = {
+                    val target = webViewRef?.url ?: webSession?.targetUrl ?: pairing.serverBaseUrl
+                    if (target.isNotBlank()) {
+                        runCatching {
+                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(target)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                        }
+                    }
+                },
+                label = { Text("Browser") },
+                leadingIcon = {
+                    Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+                },
+            )
+        }
+
+        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            AndroidView(
+                modifier = Modifier.fillMaxSize(),
+                factory = { ctx ->
+                    WebView(ctx).apply {
+                        settings.javaScriptEnabled = true
+                        settings.domStorageEnabled = true
+                        settings.useWideViewPort = true
+                        settings.loadWithOverviewMode = true
+                        settings.builtInZoomControls = true
+                        settings.displayZoomControls = false
+                        CookieManager.getInstance().setAcceptCookie(true)
+                        CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                        webChromeClient = WebChromeClient()
+                        webViewClient = object : WebViewClient() {
+                            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                                val reqUrl = request?.url?.toString().orEmpty()
+                                val serverRoot = pairing.serverBaseUrl.trimEnd('/')
+                                if (serverRoot.isNotBlank() && reqUrl.startsWith(serverRoot)) {
+                                    return false
+                                }
+                                return false
+                            }
+
+                            override fun onPageFinished(view: WebView?, url: String?) {
+                                super.onPageFinished(view, url)
+                                canGoBack = view?.canGoBack() == true
+                            }
+                        }
+                        webViewRef = this
+                        val cachedLogin = webSession?.loginUrl
+                        if (!cachedLogin.isNullOrBlank()) {
+                            loadUrl(cachedLogin)
+                        }
+                    }
+                },
+            )
+
+            if (isLoadingSession) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
+                    modifier = Modifier.fillMaxSize(),
+                ) {
+                    Column(
+                        modifier = Modifier.fillMaxSize(),
+                        verticalArrangement = Arrangement.Center,
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        CircularProgressIndicator()
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text("Apertura sicura di JournalOS...", style = MaterialTheme.typography.bodySmall)
+                    }
+                }
             }
         }
     }
@@ -328,6 +492,7 @@ private fun StatusOverviewTab(viewModel: AgentViewModel) {
     val counts by viewModel.queueCounts.collectAsStateWithLifecycle()
     val isSyncing by viewModel.isSyncing.collectAsStateWithLifecycle()
     val lastSummary by viewModel.lastSyncSummary.collectAsStateWithLifecycle()
+    val todaySnap by viewModel.todayTelemetry.collectAsStateWithLifecycle()
 
     val waFilePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent(),
@@ -371,6 +536,33 @@ private fun StatusOverviewTab(viewModel: AgentViewModel) {
             MetricCard("In Coda", counts.pendingCount.toString(), Modifier.weight(1f))
             MetricCard("Sincronizzati", counts.syncedCount.toString(), Modifier.weight(1f))
             MetricCard("Quarantena", counts.quarantinedCount.toString(), Modifier.weight(1f))
+        }
+
+        Card(
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = "Riepilogo Oggi dallo Smartphone",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    text = "Passi: ${todaySnap.steps} (${String.format("%.2f", todaySnap.distanceKm)} km) • Schermo: ${todaySnap.screenTimeMinutes} min (${todaySnap.unlockCount} sblocchi)",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Text(
+                    text = "Sveglia stimata: ${todaySnap.wakeUpTime ?: "—"} • Ultimo uso: ${todaySnap.bedtime ?: "—"}",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                if (!todaySnap.weatherSummary.isNullOrBlank()) {
+                    Text(
+                        text = "Meteo: ${todaySnap.weatherSummary}",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+            }
         }
 
         Button(

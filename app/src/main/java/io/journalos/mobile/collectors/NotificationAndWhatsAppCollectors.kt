@@ -39,9 +39,13 @@ object NotificationClassifier {
         "org.telegram.messenger" to "telegram",
         "org.thoughtcrime.securesms" to "signal",
         "com.google.android.gm" to "gmail",
+        "com.microsoft.office.outlook" to "outlook",
+        "com.microsoft.teams" to "teams",
         "com.Slack" to "slack",
         "com.discord" to "discord",
         "com.instagram.android" to "instagram",
+        "com.facebook.orca" to "messenger",
+        "com.linkedin.android" to "linkedin",
     )
 
     private val FINANCIAL_PACKAGES = setOf(
@@ -50,11 +54,35 @@ object NotificationClassifier {
         "com.paypal.android.p2pmobile",
         "com.satispay.customer",
         "com.latuabancaperandroid",
+        "com.intesasanpaolo.mobile",
         "com.unicredit",
         "com.fineco.it",
         "it.bancasella.mobile",
+        "it.bper.smart",
+        "posteitaliane.posteapp.apppostepay",
+        "com.bbva.nxt_italia",
+        "com.hype.app",
+        "com.americanexpress.android.acctsvcs.it",
         "com.n26.android",
         "com.wise.android",
+        "com.glovo",
+        "com.deliveroo.orderapp",
+        "com.justeat.app.it",
+    )
+
+    private val MEDIA_PACKAGES = mapOf(
+        "com.spotify.music" to "music",
+        "com.google.android.apps.youtube.music" to "music",
+        "com.apple.android.music" to "music",
+        "deezer.android.app" to "music",
+        "com.aspiro.tidal" to "music",
+        "com.audible.application" to "audiobook",
+        "au.com.shiftyjelly.pocketcasts" to "podcast",
+        "com.netflix.mediaclient" to "series",
+        "com.amazon.avod.thirdpartyclient" to "movie",
+        "com.disney.disneyplus" to "movie",
+        "tv.twitch.android.app" to "series",
+        "com.google.android.youtube" to "series",
     )
 
     private val AMOUNT_REGEX = Regex(
@@ -108,8 +136,20 @@ object NotificationClassifier {
             )
         }
 
+        if (packageName in MEDIA_PACKAGES.keys) {
+            if (title.isBlank()) return null
+            return ClassifiedNotification(
+                collectorId = "media_playback_notifications",
+                title = title,
+                body = body,
+                appPackage = packageName,
+            )
+        }
+
         return null
     }
+
+    fun inferMediaType(packageName: String): String = MEDIA_PACKAGES[packageName] ?: "music"
 
     fun parseCurrencyAmount(text: String): Pair<Double, String>? {
         val match = AMOUNT_REGEX.find(text) ?: return null
@@ -166,6 +206,13 @@ class JournalNotificationListenerService : NotificationListenerService() {
                 put("merchant", classified.title.take(120))
                 put("description", "${classified.title}: ${classified.body}".take(400))
                 put("payment_method", "mobile_notification")
+            }
+            "media_playback_notifications" -> buildJsonObject {
+                put("title", classified.title.take(180))
+                if (classified.body.isNotBlank()) put("creator", classified.body.take(140))
+                put("media_type", NotificationClassifier.inferMediaType(classified.appPackage))
+                put("app_name", classified.appPackage)
+                put("summary", "${classified.title}" + if (classified.body.isNotBlank()) " — ${classified.body}" else "")
             }
             else -> buildJsonObject {
                 put("sender", classified.title.ifBlank { "Contact" })

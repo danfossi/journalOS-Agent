@@ -1,7 +1,9 @@
 package io.journalos.mobile
 
+import io.journalos.mobile.collectors.CollectorCatalog
 import io.journalos.mobile.collectors.NoiseFilter
 import io.journalos.mobile.collectors.NotificationClassifier
+import io.journalos.mobile.collectors.WeatherCodeMapper
 import org.junit.Assert.assertFalse
 import io.journalos.mobile.collectors.WhatsAppExportImporter
 import io.journalos.mobile.core.auth.CredentialStore
@@ -146,5 +148,33 @@ class MobileAgentCoreTest {
         assertTrue(NoiseFilter.isNoisyCall(contactName = "+390299887766", direction = "missed", durationSeconds = 0))
         assertTrue(NoiseFilter.isNoisyCall(contactName = "Private Number", direction = "incoming", durationSeconds = 3))
         assertFalse(NoiseFilter.isNoisyCall(contactName = "Nuria", direction = "incoming", durationSeconds = 180))
+    }
+
+    @Test
+    fun catalogsAllSixteenNativeCollectorsAndMapsWeatherAndSteps() {
+        val ids = CollectorCatalog.ALL_SPECS.map { it.id }.toSet()
+        assertEquals(16, ids.size)
+        assertTrue("steps_and_pedometer" in ids)
+        assertTrue("device_routine" in ids)
+        assertTrue("weather_context" in ids)
+        assertTrue("wifi_and_bluetooth_context" in ids)
+        assertTrue("media_playback_notifications" in ids)
+        assertTrue("activity_recognition" in ids)
+
+        assertEquals("sunny", WeatherCodeMapper.mapWmoCondition(0, 0.0))
+        assertEquals("rain", WeatherCodeMapper.mapWmoCondition(61, 4.5))
+        assertEquals("snow", WeatherCodeMapper.mapWmoCondition(73, 3.0))
+        assertEquals("very_cold", WeatherCodeMapper.mapTemperatureRange(2.0))
+        assertEquals("warm", WeatherCodeMapper.mapTemperatureRange(24.0))
+        assertEquals(7.62, WeatherCodeMapper.estimateStepsToDistanceKm(10_000), 0.05)
+
+        val spotify = NotificationClassifier.classify(
+            packageName = "com.spotify.music",
+            rawTitle = "Bohemian Rhapsody",
+            rawText = "Queen",
+        )
+        assertNotNull(spotify)
+        assertEquals("media_playback_notifications", spotify?.collectorId)
+        assertEquals("music", NotificationClassifier.inferMediaType("com.spotify.music"))
     }
 }

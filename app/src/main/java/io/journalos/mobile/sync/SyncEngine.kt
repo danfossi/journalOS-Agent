@@ -1,14 +1,19 @@
 package io.journalos.mobile.sync
 
 import android.content.Context
+import io.journalos.mobile.collectors.ActivityRecognitionCollector
 import io.journalos.mobile.collectors.AppUsageCollector
 import io.journalos.mobile.collectors.CalendarCollector
 import io.journalos.mobile.collectors.CallLogCollector
+import io.journalos.mobile.collectors.DeviceRoutineCollector
 import io.journalos.mobile.collectors.EvidenceCollector
 import io.journalos.mobile.collectors.HealthConnectCollector
 import io.journalos.mobile.collectors.LocationCollector
 import io.journalos.mobile.collectors.PersonalMediaCollector
 import io.journalos.mobile.collectors.SmsCollector
+import io.journalos.mobile.collectors.StepsAndPedometerCollector
+import io.journalos.mobile.collectors.WeatherContextCollector
+import io.journalos.mobile.collectors.WifiAndBluetoothContextCollector
 import io.journalos.mobile.core.auth.CredentialStore
 import io.journalos.mobile.core.crypto.HashingUtils
 import io.journalos.mobile.core.db.AppDatabase
@@ -49,12 +54,17 @@ class SyncEngine(
     val lastSyncSummary: StateFlow<String?> = _lastSyncSummary.asStateFlow()
 
     val pollingCollectors: List<EvidenceCollector> = listOf(
+        LocationCollector(),
+        WeatherContextCollector(),
+        StepsAndPedometerCollector(),
+        ActivityRecognitionCollector(),
+        DeviceRoutineCollector(),
+        AppUsageCollector(),
+        WifiAndBluetoothContextCollector(),
+        HealthConnectCollector(),
+        CalendarCollector(),
         SmsCollector(),
         CallLogCollector(),
-        CalendarCollector(),
-        AppUsageCollector(),
-        LocationCollector(),
-        HealthConnectCollector(),
         PersonalMediaCollector(),
     )
 

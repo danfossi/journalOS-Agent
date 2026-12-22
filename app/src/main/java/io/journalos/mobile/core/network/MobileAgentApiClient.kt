@@ -146,6 +146,15 @@ class MobileAgentApiClient(
         return executeRaw(req)
     }
 
+    suspend fun createWebSession(section: String = "today"): ApiResult<WebSessionPayload> {
+        val bodyStr = json.encodeToString(WebSessionRequest(section = section))
+        val req = authorizedRequestBuilder("/auth/web-session")
+            ?.post(bodyStr.toRequestBody(JSON_MEDIA_TYPE))
+            ?.build()
+            ?: return ApiResult.Unauthorized("NO_CREDENTIALS", "Dispositivo non associato")
+        return executeEnvelope(req)
+    }
+
     private fun authorizedRequestBuilder(relativePath: String): Request.Builder? {
         val base = credentialStore.apiBaseUrl
         val token = credentialStore.deviceToken
