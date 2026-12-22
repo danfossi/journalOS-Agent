@@ -1,9 +1,16 @@
 package io.journalos.mobile
 
 import io.journalos.mobile.collectors.CollectorCatalog
+import io.journalos.mobile.collectors.DeviceRoutineAnalyzer
+import io.journalos.mobile.collectors.HealthSleepWindow
 import io.journalos.mobile.collectors.NoiseFilter
 import io.journalos.mobile.collectors.NotificationClassifier
+import io.journalos.mobile.collectors.UsageSignal
+import io.journalos.mobile.collectors.UsageSignalKind
 import io.journalos.mobile.collectors.WeatherCodeMapper
+import java.time.LocalDate
+import java.time.LocalTime
+import java.time.ZoneId
 import org.junit.Assert.assertFalse
 import io.journalos.mobile.collectors.WhatsAppExportImporter
 import io.journalos.mobile.core.auth.CredentialStore
@@ -176,5 +183,84 @@ class MobileAgentCoreTest {
         assertNotNull(spotify)
         assertEquals("media_playback_notifications", spotify?.collectorId)
         assertEquals("music", NotificationClassifier.inferMediaType("com.spotify.music"))
+    }
+
+    @Test
+    fun estimatesWakeUpIgnoringNightNoiseAndShortGlances() {
+        val zone = ZoneId.of("Europe/Rome")
+        val day = LocalDate.of(2026, 12, 22)
+        val prevDay = day.minusDays(1)
+        fun ts(d: LocalDate, hh: Int, mm: Int, ss: Int = 0): Long =
+            d.atTime(LocalTime.of(hh, mm, ss)).atZone(zone).toInstant().toEpochMilli()
+
+        val signals = listOf(
+            // Late evening WhatsApp session ending 23:30
+            UsageSignal(ts(prevDay, 23, 15, 0), UsageSignalKind.APP_RESUMED, "com.whatsapp"),
+            UsageSignal(ts(prevDay, 23, 30, 0), UsageSignalKind.APP_PAUSED, "com.whatsapp"),
+            // Spurious system/AoD wakes overnight
+            UsageSignal(ts(day, 4, 20, 0), UsageSignalKind.APP_RESUMED, "com.android.systemui"),
+            UsageSignal(ts(day, 4, 22, 0), UsageSignalKind.APP_PAUSED, "com.android.systemui"),
+            UsageSignal(ts(day, 5, 10, 0), UsageSignalKind.APP_RESUMED, "com.miui.aod"),
+            UsageSignal(ts(day, 5, 12, 0), UsageSignalKind.APP_PAUSED, "com.miui.aod"),
+            // Brief 10-second phone glance at 05:40 (must be ignored!)
+            UsageSignal(ts(day, 5, 40, 0), UsageSignalKind.APP_RESUMED, "com.whatsapp"),
+            UsageSignal(ts(day, 5, 40, 10), UsageSignalKind.APP_PAUSED, "com.whatsapp"),
+            // Real sustained wake-up at 07:35
+            UsageSignal(ts(day, 7, 34, 50), UsageSignalKind.UNLOCK, "com.android.systemui"),
+            UsageSignal(ts(day, 7, 35, 0), UsageSignalKind.APP_RESUMED, "com.whatsapp"),
+            UsageSignal(ts(day, 7, 38, 0), UsageSignalKind.APP_PAUSED, "com.whatsapp"),
+            UsageSignal(ts(day, 7, 42, 0), UsageSignalKind.APP_RESUMED, "com.android.chrome"),
+            UsageSignal(ts(day, 7, 48, 0), UsageSignalKind.APP_PAUSED, "com.android.chrome"),
+        )
+
+        val routine = DeviceRoutineAnalyzer.estimateRoutine(
+            day = day,
+            zone = zone,
+            nowMs = ts(day, 11, 30),
+            signals = signals,
+        )
+
+        assertNotNull(routine)
+        assertTrue(routine?.wakeUpTime == "07:34" || routine?.wakeUpTime == "07:35")
+        assertTrue("Expected ~485 min sleep, got ${routine?.estimatedSleepMinutes}", (routine?.estimatedSleepMinutes ?: 0) in 470..500)
+        assertNull("Should not report bedtime at 11:30 AM on today", routine?.bedtime)
+        assertEquals("com.whatsapp", routine?.firstApp)
+    }
+
+    @Test
+    fun estimatesBedtimeForCompletedPastDayAndPrefersHealthConnectSleep() {
+        val zone = ZoneId.of("Europe/Rome")
+        val pastDay = LocalDate.of(2026, 12, 20)
+        val today = LocalDate.of(2026, 12, 21)
+        fun ts(d: LocalDate, hh: Int, mm: Int, ss: Int = 0): Long =
+            d.atTime(LocalTime.of(hh, mm, ss)).atZone(zone).toInstant().toEpochMilli()
+
+        val signals = listOf(
+            UsageSignal(ts(pastDay, 23, 35), UsageSignalKind.APP_RESUMED, "com.whatsapp"),
+            UsageSignal(ts(pastDay, 23, 40), UsageSignalKind.APP_PAUSED, "com.whatsapp"),
+            UsageSignal(ts(today, 6, 10), UsageSignalKind.APP_RESUMED, "com.android.chrome"),
+            UsageSignal(ts(today, 6, 15), UsageSignalKind.APP_PAUSED, "com.android.chrome"),
+        )
+
+        val pastRoutine = DeviceRoutineAnalyzer.estimateRoutine(
+            day = pastDay,
+            zone = zone,
+            nowMs = ts(today, 12, 0),
+            signals = signals,
+        )
+        assertEquals("23:35", pastRoutine?.bedtime)
+
+        val hcRoutine = DeviceRoutineAnalyzer.estimateRoutine(
+            day = today,
+            zone = zone,
+            nowMs = ts(today, 12, 0),
+            signals = signals,
+            healthConnectSleep = HealthSleepWindow(
+                startMs = ts(pastDay, 23, 45),
+                endMs = ts(today, 7, 15),
+            ),
+        )
+        assertEquals("07:15", hcRoutine?.wakeUpTime)
+        assertEquals(450, hcRoutine?.estimatedSleepMinutes)
     }
 }

@@ -22,6 +22,7 @@ import androidx.core.content.ContextCompat
 import androidx.health.connect.client.HealthConnectClient
 import androidx.health.connect.client.permission.HealthPermission
 import androidx.health.connect.client.records.DistanceRecord
+import androidx.health.connect.client.records.SleepSessionRecord
 import androidx.health.connect.client.records.StepsRecord
 import androidx.health.connect.client.records.TotalCaloriesBurnedRecord
 import androidx.health.connect.client.request.ReadRecordsRequest
@@ -139,9 +140,17 @@ object TodayTelemetryHelper {
         ensureDay(context)
         val p = prefs(context)
         p.edit().apply {
-            if (!wake.isNullOrBlank()) putString(KEY_WAKE, wake)
-            if (!bed.isNullOrBlank()) putString(KEY_BED, bed)
-            if (unlocks > 0) putInt(KEY_UNLOCKS, max(p.getInt(KEY_UNLOCKS, 0), unlocks))
+            if (!wake.isNullOrBlank()) {
+                putString(KEY_WAKE, wake)
+            } else {
+                remove(KEY_WAKE)
+            }
+            if (!bed.isNullOrBlank()) {
+                putString(KEY_BED, bed)
+            } else {
+                remove(KEY_BED)
+            }
+            putInt(KEY_UNLOCKS, max(0, unlocks))
         }.apply()
     }
 
@@ -441,12 +450,258 @@ class ActivityRecognitionCollector : EvidenceCollector {
     }
 }
 
+enum class UsageSignalKind {
+    UNLOCK,
+    APP_RESUMED,
+    APP_PAUSED,
+}
+
+data class UsageSignal(
+    val timestampMs: Long,
+    val kind: UsageSignalKind,
+    val packageName: String?,
+)
+
+data class HealthSleepWindow(
+    val startMs: Long,
+    val endMs: Long,
+)
+
+object DeviceRoutineAnalyzer {
+    val IGNORED_PACKAGES: Set<String> = setOf(
+        "android",
+        "com.android.systemui",
+        "com.miui.aod",
+        "com.miui.home",
+        "com.miui.securitycenter",
+        "com.miui.notification",
+        "com.xiaomi.xmsf",
+        "com.xiaomi.misettings",
+        "com.lbe.security.miui",
+        "com.google.android.apps.nexuslauncher",
+        "com.sec.android.app.launcher",
+        "com.android.launcher3",
+        "com.android.deskclock",
+        "com.google.android.deskclock",
+        "com.android.incallui",
+        "com.google.android.gms",
+        "com.google.android.permissioncontroller",
+        "io.journalos.mobile",
+    )
+
+    private const val MIN_APP_SESSION_MS = 15_000L
+    private const val SUSTAINED_APP_SESSION_MS = 30_000L
+    private const val UNLOCK_PAIR_WINDOW_MS = 90_000L
+    private const val MIN_SLEEP_GAP_MS = 150L * 60_000L
+    private const val SUSTAINED_CLUSTER_WINDOW_MS = 45L * 60_000L
+
+    private data class GenuineInteraction(
+        val timestampMs: Long,
+        val durationMs: Long,
+        val packageName: String?,
+    )
+
+    fun estimateRoutine(
+        day: LocalDate,
+        zone: ZoneId,
+        nowMs: Long,
+        signals: List<UsageSignal>,
+        healthConnectSleep: HealthSleepWindow? = null,
+    ): DeviceRoutineCollector.DayRoutine? {
+        val hhMm = DateTimeFormatter.ofPattern("HH:mm").withZone(zone)
+        val sorted = signals.sortedBy { it.timestampMs }
+
+        val dayStartMs = day.atStartOfDay(zone).toInstant().toEpochMilli()
+        val nextDayEndMs = day.plusDays(1).atTime(LocalTime.of(3, 30)).atZone(zone).toInstant().toEpochMilli()
+        val dayUnlocks = sorted.count {
+            it.kind == UsageSignalKind.UNLOCK && it.timestampMs in dayStartMs..nextDayEndMs
+        }
+
+        // Build genuine human interaction events (never SCREEN_INTERACTIVE, never system/AoD/launcher noise)
+        val pauseTimesByPkg = mutableMapOf<String, ArrayDeque<Long>>()
+        sorted.forEach { sig ->
+            if (sig.kind == UsageSignalKind.APP_PAUSED && !sig.packageName.isNullOrBlank()) {
+                pauseTimesByPkg.getOrPut(sig.packageName) { ArrayDeque() }.addLast(sig.timestampMs)
+            }
+        }
+
+        val unlockTimes = sorted.filter { it.kind == UsageSignalKind.UNLOCK }.map { it.timestampMs }
+        val nonIgnoredResumedTimes = sorted
+            .filter { it.kind == UsageSignalKind.APP_RESUMED && !isIgnoredPackage(it.packageName) }
+            .map { it.timestampMs }
+
+        val genuine = mutableListOf<GenuineInteraction>()
+        for (sig in sorted) {
+            when (sig.kind) {
+                UsageSignalKind.APP_RESUMED -> {
+                    val pkg = sig.packageName
+                    if (isIgnoredPackage(pkg)) continue
+                    val queue = pkg?.let { pauseTimesByPkg[it] }
+                    var pauseTs: Long? = null
+                    while (queue != null && queue.isNotEmpty() && queue.first() < sig.timestampMs) {
+                        queue.removeFirst()
+                    }
+                    if (queue != null && queue.isNotEmpty()) {
+                        pauseTs = queue.removeFirst()
+                    }
+                    val durationMs = if (pauseTs != null) (pauseTs - sig.timestampMs).coerceAtLeast(0L) else 0L
+                    val hasNearbyUnlock = unlockTimes.any { kotlin.math.abs(it - sig.timestampMs) <= 60_000L }
+                    if (durationMs >= MIN_APP_SESSION_MS || (pauseTs == null && hasNearbyUnlock)) {
+                        genuine.add(GenuineInteraction(sig.timestampMs, durationMs, pkg))
+                    }
+                }
+
+                UsageSignalKind.UNLOCK -> {
+                    val hasFollowupApp = nonIgnoredResumedTimes.any {
+                        it >= sig.timestampMs && (it - sig.timestampMs) <= UNLOCK_PAIR_WINDOW_MS
+                    }
+                    if (hasFollowupApp) {
+                        genuine.add(GenuineInteraction(sig.timestampMs, 0L, null))
+                    }
+                }
+
+                UsageSignalKind.APP_PAUSED -> Unit
+            }
+        }
+
+        // Morning wake-up estimation
+        var wakeMs: Long? = null
+        var wakeApp: String? = null
+        var sleepMinutes: Int? = null
+
+        val validHcSleep = healthConnectSleep?.takeIf {
+            val durMin = (it.endMs - it.startMs) / 60_000L
+            val endDay = Instant.ofEpochMilli(it.endMs).atZone(zone).toLocalDate()
+            endDay == day && durMin >= 120L
+        }
+
+        if (validHcSleep != null) {
+            wakeMs = validHcSleep.endMs
+            sleepMinutes = ((validHcSleep.endMs - validHcSleep.startMs) / 60_000L).toInt().coerceIn(120, 960)
+            wakeApp = genuine.firstOrNull { it.timestampMs >= validHcSleep.endMs - 60_000L }?.packageName
+        } else {
+            val overnightStartMs = day.minusDays(1).atTime(LocalTime.of(19, 0)).atZone(zone).toInstant().toEpochMilli()
+            val wakeCeilingMs = min(nowMs, day.atTime(LocalTime.of(14, 0)).atZone(zone).toInstant().toEpochMilli())
+            val wakeMinEndMs = day.atTime(LocalTime.of(4, 30)).atZone(zone).toInstant().toEpochMilli()
+            val gapStartLimitMs = day.atTime(LocalTime.of(8, 0)).atZone(zone).toInstant().toEpochMilli()
+
+            val overnightEvents = genuine.filter { it.timestampMs in overnightStartMs..wakeCeilingMs }
+
+            data class SleepGapCandidate(
+                val startMs: Long,
+                val endMs: Long,
+                val endInteraction: GenuineInteraction,
+                val isSustainedWake: Boolean,
+            )
+
+            val candidates = mutableListOf<SleepGapCandidate>()
+            for (i in 0 until overnightEvents.size - 1) {
+                val prev = overnightEvents[i]
+                val next = overnightEvents[i + 1]
+                val gapMs = next.timestampMs - prev.timestampMs
+                if (gapMs >= MIN_SLEEP_GAP_MS && prev.timestampMs <= gapStartLimitMs && next.timestampMs >= wakeMinEndMs) {
+                    val clusterCount = overnightEvents.count {
+                        it.timestampMs >= next.timestampMs && it.timestampMs <= next.timestampMs + SUSTAINED_CLUSTER_WINDOW_MS
+                    }
+                    val sustained = next.durationMs >= SUSTAINED_APP_SESSION_MS || clusterCount >= 2
+                    candidates.add(SleepGapCandidate(prev.timestampMs, next.timestampMs, next, sustained))
+                }
+            }
+
+            // Prefer the longest gap ending with sustained activity; bridge isolated 10s middle-of-the-night glances
+            val sustainedWakeCandidates = candidates.filter { it.isSustainedWake }
+            var chosen = sustainedWakeCandidates.maxByOrNull { it.endMs - it.startMs }
+
+            if (chosen != null) {
+                // If an earlier non-sustained single glance split a longer sleep window, expand gapStart backwards
+                val precedingGlanceStart = overnightEvents
+                    .filter { it.timestampMs < chosen!!.endMs }
+                    .let { prior ->
+                        var idx = prior.indexOfLast { it.timestampMs == chosen!!.startMs }
+                        var earliestStart = chosen!!.startMs
+                        while (idx >= 1) {
+                            val currentEv = prior[idx]
+                            val prevEv = prior[idx - 1]
+                            val isGlance = currentEv.durationMs < SUSTAINED_APP_SESSION_MS
+                            val followedQuietly = (chosen!!.endMs - currentEv.timestampMs) >= 60L * 60_000L
+                            val gapBefore = currentEv.timestampMs - prevEv.timestampMs
+                            if (isGlance && followedQuietly && gapBefore >= 60L * 60_000L) {
+                                earliestStart = prevEv.timestampMs
+                                idx--
+                            } else {
+                                break
+                            }
+                        }
+                        earliestStart
+                    }
+                val finalEnd = chosen.endMs
+                // If chosen.endInteraction was an UNLOCK paired with an app right after, prefer the app package name
+                val pkg = chosen.endInteraction.packageName ?: overnightEvents.firstOrNull {
+                    it.timestampMs >= finalEnd && !it.packageName.isNullOrBlank()
+                }?.packageName
+                wakeMs = finalEnd
+                wakeApp = pkg
+                sleepMinutes = ((finalEnd - precedingGlanceStart) / 60_000L).toInt().coerceIn(180, 840)
+            } else {
+                val anyGap = candidates.maxByOrNull { it.endMs - it.startMs }
+                if (anyGap != null) {
+                    wakeMs = anyGap.endMs
+                    wakeApp = anyGap.endInteraction.packageName ?: overnightEvents.firstOrNull {
+                        it.timestampMs >= anyGap.endMs && !it.packageName.isNullOrBlank()
+                    }?.packageName
+                    sleepMinutes = ((anyGap.endMs - anyGap.startMs) / 60_000L).toInt().coerceIn(180, 840)
+                } else {
+                    val fallbackStart = day.atTime(LocalTime.of(5, 0)).atZone(zone).toInstant().toEpochMilli()
+                    val fallbackEnd = min(nowMs, day.atTime(LocalTime.of(13, 30)).atZone(zone).toInstant().toEpochMilli())
+                    val firstReal = genuine.firstOrNull { it.timestampMs in fallbackStart..fallbackEnd && !it.packageName.isNullOrBlank() }
+                    wakeMs = firstReal?.timestampMs
+                    wakeApp = firstReal?.packageName
+                }
+            }
+        }
+
+        // Evening bedtime estimation (only after 21:00 for today, or for completed past days)
+        val nowZdt = Instant.ofEpochMilli(nowMs).atZone(zone)
+        val today = nowZdt.toLocalDate()
+        val canEstimateBedtime = day.isBefore(today) || (day == today && nowZdt.toLocalTime() >= LocalTime.of(21, 0))
+
+        var bedMs: Long? = null
+        var bedApp: String? = null
+        if (canEstimateBedtime) {
+            val eveStartMs = day.atTime(LocalTime.of(20, 30)).atZone(zone).toInstant().toEpochMilli()
+            val eveEndMs = min(nowMs, nextDayEndMs)
+            if (eveEndMs > eveStartMs) {
+                val lastEve = genuine.lastOrNull { it.timestampMs in eveStartMs..eveEndMs && !it.packageName.isNullOrBlank() }
+                    ?: genuine.lastOrNull { it.timestampMs in eveStartMs..eveEndMs }
+                bedMs = lastEve?.timestampMs
+                bedApp = lastEve?.packageName
+            }
+        }
+
+        if (wakeMs == null && bedMs == null && dayUnlocks == 0) return null
+
+        return DeviceRoutineCollector.DayRoutine(
+            wakeUpTime = wakeMs?.let { hhMm.format(Instant.ofEpochMilli(it)) },
+            bedtime = bedMs?.let { hhMm.format(Instant.ofEpochMilli(it)) },
+            estimatedSleepMinutes = sleepMinutes,
+            unlockCount = dayUnlocks,
+            firstApp = wakeApp,
+            lastApp = bedApp,
+        )
+    }
+
+    private fun isIgnoredPackage(packageName: String?): Boolean {
+        if (packageName.isNullOrBlank()) return true
+        return packageName in IGNORED_PACKAGES
+    }
+}
+
 class DeviceRoutineCollector : EvidenceCollector {
 
     override val spec: CollectorSpec = CollectorCatalog.ALL_SPECS.first { it.id == "device_routine" }
 
     override fun hasPermission(context: Context): Boolean {
-        return CollectorCatalog.hasUsageStatsPermission(context)
+        return CollectorCatalog.hasUsageStatsPermission(context) || HealthConnectCollector.isAvailable(context)
     }
 
     override suspend fun collectIncremental(
@@ -454,16 +709,49 @@ class DeviceRoutineCollector : EvidenceCollector {
         currentCursor: String?,
     ): CollectorRunResult {
         val usm = context.getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager
-            ?: return CollectorRunResult(spec.id, emptyList(), currentCursor, "UsageStatsManager non disponibile")
-
         val zone = ZoneId.systemDefault()
+        val nowMs = System.currentTimeMillis()
         val today = LocalDate.now(zone)
         val hhMm = DateTimeFormatter.ofPattern("HH:mm").withZone(zone)
         val items = mutableListOf<PendingEvidenceEntity>()
 
+        // Load Health Connect SleepSessionRecords (authoritative when available)
+        val hcSleepByDay = mutableMapOf<LocalDate, HealthSleepWindow>()
+        if (HealthConnectCollector.isAvailable(context)) {
+            runCatching {
+                val client = HealthConnectClient.getOrCreate(context)
+                val granted = client.permissionController.getGrantedPermissions()
+                if (granted.contains(HealthPermission.getReadPermission(SleepSessionRecord::class))) {
+                    val startInstant = today.minusDays(8).atStartOfDay(zone).toInstant()
+                    val filter = TimeRangeFilter.between(startInstant, Instant.ofEpochMilli(nowMs))
+                    client.readRecords(ReadRecordsRequest(SleepSessionRecord::class, filter)).records
+                        .forEach { rec ->
+                            val endDay = rec.endTime.atZone(zone).toLocalDate()
+                            val startMs = rec.startTime.toEpochMilli()
+                            val endMs = rec.endTime.toEpochMilli()
+                            val existing = hcSleepByDay[endDay]
+                            if (existing == null || (endMs - startMs) > (existing.endMs - existing.startMs)) {
+                                hcSleepByDay[endDay] = HealthSleepWindow(startMs, endMs)
+                            }
+                        }
+                }
+            }
+        }
+
+        if (usm == null && hcSleepByDay.isEmpty()) {
+            return CollectorRunResult(spec.id, emptyList(), currentCursor, "UsageStatsManager non disponibile")
+        }
+
         for (offset in 6L downTo 0L) {
             val day = today.minusDays(offset)
-            val routine = computeRoutineForLogicalDay(usm, day, zone, hhMm) ?: continue
+            val signals = usm?.let { queryUsageSignals(it, day, zone, nowMs) }.orEmpty()
+            val routine = DeviceRoutineAnalyzer.estimateRoutine(
+                day = day,
+                zone = zone,
+                nowMs = nowMs,
+                signals = signals,
+                healthConnectSleep = hcSleepByDay[day],
+            ) ?: continue
 
             if (day == today) {
                 TodayTelemetryHelper.updateRoutine(context, routine.wakeUpTime, routine.bedtime, routine.unlockCount)
@@ -494,6 +782,7 @@ class DeviceRoutineCollector : EvidenceCollector {
                 routine.firstApp?.let { put("first_app", it) }
                 routine.lastApp?.let { put("last_app", it) }
                 put("day_type_hint", dayTypeHint)
+                put("sleep_source", if (hcSleepByDay[day] != null) "health_connect" else "usage_sleep_gap")
                 if (day == today && alarmClock != null) put("next_alarm_time", alarmClock)
                 if (day == today && isCharging != null) put("is_charging", isCharging)
                 put(
@@ -502,20 +791,19 @@ class DeviceRoutineCollector : EvidenceCollector {
                 )
             }
 
-            val stampSuffix = if (day == today) ":h${System.currentTimeMillis() / 3_600_000L}" else ""
-            val occurredMs = day.atTime(23, 50).atZone(zone).toInstant().toEpochMilli()
-                .coerceAtMost(System.currentTimeMillis())
+            val stampSuffix = if (day == today) ":h${nowMs / 3_600_000L}" else ""
+            val occurredMs = day.atTime(23, 50).atZone(zone).toInstant().toEpochMilli().coerceAtMost(nowMs)
 
             items.add(
                 CollectorCatalog.buildEntity(
                     eventId = "routine:$day$stampSuffix",
                     collectorId = spec.id,
-                    acquisitionMethod = "usage_stats_events",
+                    acquisitionMethod = if (hcSleepByDay[day] != null) "health_connect_sleep" else "usage_stats_events",
                     occurredAtMs = occurredMs,
                     payload = payload,
                     completenessLevel = "complete",
-                    inferenceLevel = "inferred",
-                    confidence = 0.84,
+                    inferenceLevel = if (hcSleepByDay[day] != null) "observed" else "inferred",
+                    confidence = if (hcSleepByDay[day] != null) 0.94 else 0.86,
                 ),
             )
         }
@@ -543,70 +831,46 @@ class DeviceRoutineCollector : EvidenceCollector {
             day: LocalDate,
             zone: ZoneId,
             hhMm: DateTimeFormatter,
+            healthConnectSleep: HealthSleepWindow? = null,
         ): DayRoutine? {
-            val windowStartMs = day.atTime(LocalTime.of(4, 0)).atZone(zone).toInstant().toEpochMilli()
+            val nowMs = System.currentTimeMillis()
+            val signals = queryUsageSignals(usm, day, zone, nowMs)
+            return DeviceRoutineAnalyzer.estimateRoutine(
+                day = day,
+                zone = zone,
+                nowMs = nowMs,
+                signals = signals,
+                healthConnectSleep = healthConnectSleep,
+            )
+        }
+
+        private fun queryUsageSignals(
+            usm: UsageStatsManager,
+            day: LocalDate,
+            zone: ZoneId,
+            nowMs: Long,
+        ): List<UsageSignal> {
+            val windowStartMs = day.minusDays(1).atTime(LocalTime.of(19, 0)).atZone(zone).toInstant().toEpochMilli()
             val windowEndMs = day.plusDays(1).atTime(LocalTime.of(3, 30)).atZone(zone).toInstant().toEpochMilli()
-                .coerceAtMost(System.currentTimeMillis())
-            if (windowEndMs <= windowStartMs) return null
+                .coerceAtMost(nowMs)
+            if (windowEndMs <= windowStartMs) return emptyList()
 
-            val events = runCatching { usm.queryEvents(windowStartMs, windowEndMs) }.getOrNull() ?: return null
+            val events = runCatching { usm.queryEvents(windowStartMs, windowEndMs) }.getOrNull() ?: return emptyList()
             val ev = UsageEvents.Event()
-
-            var firstMorningMs: Long? = null
-            var firstMorningApp: String? = null
-            var lastEveningMs: Long? = null
-            var lastEveningApp: String? = null
-            var unlocks = 0
+            val result = mutableListOf<UsageSignal>()
 
             while (events.hasNextEvent()) {
                 events.getNextEvent(ev)
-                val ts = ev.timeStamp
-                val type = ev.eventType
-
-                if (type == UsageEvents.Event.KEYGUARD_HIDDEN) {
-                    unlocks++
-                }
-
-                val isInteractive = type == UsageEvents.Event.ACTIVITY_RESUMED ||
-                    type == UsageEvents.Event.KEYGUARD_HIDDEN ||
-                    type == UsageEvents.Event.SCREEN_INTERACTIVE
-
-                if (!isInteractive) continue
-
-                val localDt = Instant.ofEpochMilli(ts).atZone(zone)
-                val localDate = localDt.toLocalDate()
-                val hour = localDt.hour
-
-                // First morning interaction (04:15 - 13:30)
-                if (localDate == day && (hour > 4 || (hour == 4 && localDt.minute >= 15)) && hour <= 13) {
-                    if (firstMorningMs == null || ts < firstMorningMs) {
-                        firstMorningMs = ts
-                        if (!ev.packageName.isNullOrBlank()) firstMorningApp = ev.packageName
-                    }
-                }
-
-                // Last evening/night interaction (20:30 same day -> 03:30 next day)
-                val isEvening = (localDate == day && (hour > 20 || (hour == 20 && localDt.minute >= 30))) ||
-                    (localDate == day.plusDays(1) && hour <= 3)
-                if (isEvening && (lastEveningMs == null || ts > lastEveningMs)) {
-                    lastEveningMs = ts
-                    if (!ev.packageName.isNullOrBlank()) lastEveningApp = ev.packageName
-                }
+                val kind = when (ev.eventType) {
+                    UsageEvents.Event.KEYGUARD_HIDDEN -> UsageSignalKind.UNLOCK
+                    UsageEvents.Event.ACTIVITY_RESUMED -> UsageSignalKind.APP_RESUMED
+                    UsageEvents.Event.ACTIVITY_PAUSED, UsageEvents.Event.ACTIVITY_STOPPED -> UsageSignalKind.APP_PAUSED
+                    else -> null
+                } ?: continue
+                result.add(UsageSignal(ev.timeStamp, kind, ev.packageName))
             }
 
-            if (firstMorningMs == null && lastEveningMs == null && unlocks == 0) return null
-
-            val wakeStr = firstMorningMs?.let { hhMm.format(Instant.ofEpochMilli(it)) }
-            val bedStr = lastEveningMs?.let { hhMm.format(Instant.ofEpochMilli(it)) }
-
-            return DayRoutine(
-                wakeUpTime = wakeStr,
-                bedtime = bedStr,
-                estimatedSleepMinutes = null,
-                unlockCount = unlocks,
-                firstApp = firstMorningApp,
-                lastApp = lastEveningApp,
-            )
+            return result
         }
     }
 }

@@ -92,6 +92,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import io.journalos.mobile.BuildConfig
 import io.journalos.mobile.collectors.CollectorCatalog
 import io.journalos.mobile.collectors.CollectorSpec
 import io.journalos.mobile.collectors.HealthConnectCollector
@@ -282,7 +283,7 @@ private fun DashboardScaffold(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("JournalOS v1.1.0") },
+                title = { Text("JournalOS v${BuildConfig.VERSION_NAME}") },
                 actions = {
                     TextButton(onClick = viewModel::triggerManualSync) {
                         Icon(Icons.Default.Refresh, contentDescription = "Sync")
@@ -327,7 +328,10 @@ private fun DashboardScaffold(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .padding(horizontal = if (selectedTab == 0) 6.dp else 16.dp, vertical = 6.dp),
+                .padding(
+                    horizontal = if (selectedTab == 0) 0.dp else 16.dp,
+                    vertical = if (selectedTab == 0) 2.dp else 6.dp,
+                ),
         ) {
             if (!bannerMessage.isNullOrBlank()) {
                 BannerCard(message = bannerMessage, onDismiss = viewModel::dismissBanner)
@@ -389,7 +393,8 @@ private fun JournalOsPortalTab(viewModel: AgentViewModel) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -411,6 +416,14 @@ private fun JournalOsPortalTab(viewModel: AgentViewModel) {
                     label = { Text(label) },
                 )
             }
+
+            AssistChip(
+                onClick = { webViewRef?.reload() },
+                label = { Text("Ricarica") },
+                leadingIcon = {
+                    Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                },
+            )
 
             AssistChip(
                 onClick = {
@@ -436,9 +449,10 @@ private fun JournalOsPortalTab(viewModel: AgentViewModel) {
                         settings.javaScriptEnabled = true
                         settings.domStorageEnabled = true
                         settings.useWideViewPort = true
-                        settings.loadWithOverviewMode = true
-                        settings.builtInZoomControls = true
+                        settings.loadWithOverviewMode = false
+                        settings.builtInZoomControls = false
                         settings.displayZoomControls = false
+                        settings.textZoom = 100
                         CookieManager.getInstance().setAcceptCookie(true)
                         CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
                         webChromeClient = WebChromeClient()
