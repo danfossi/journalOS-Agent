@@ -1,0 +1,137 @@
+package io.journalos.mobile
+
+import io.journalos.mobile.collectors.NotificationClassifier
+import io.journalos.mobile.collectors.WhatsAppExportImporter
+import io.journalos.mobile.core.auth.CredentialStore
+import io.journalos.mobile.core.crypto.HashingUtils
+import io.journalos.mobile.core.network.BatchSyncPayload
+import io.journalos.mobile.core.network.BatchSyncRequest
+import io.journalos.mobile.core.network.DataEnvelope
+import io.journalos.mobile.core.network.MobileAgentApiClient
+import io.journalos.mobile.core.network.MobileEvidenceRecord
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class MobileAgentCoreTest {
+
+    @Test
+    fun normalizesServerAndApiUrlsCleanly() {
+        assertEquals(
+            "http://192.168.33.170:8000/api/mobile-agent/v1",
+            CredentialStore.normalizeApiBaseUrl("192.168.33.170:8000/"),
+        )
+        assertEquals(
+            "https://journal.example.com/api/mobile-agent/v1",
+            CredentialStore.normalizeApiBaseUrl("https://journal.example.com/api/mobile-agent/v1/"),
+        )
+    }
+
+    @Test
+    fun classifiesWhatsAppMessagingAndFinancialNotifications() {
+        val waSummary = NotificationClassifier.classify(
+            packageName = "com.whatsapp",
+            rawTitle = "WhatsApp",
+            rawText = "18 nuovi messaggi da 3 chat",
+        )
+        assertNull(waSummary)
+
+        val waMsg = NotificationClassifier.classify(
+            packageName = "com.whatsapp",
+            rawTitle = "Marco Rossi",
+            rawText = "Ci vediamo sabato mattina in pista!",
+        )
+        assertNotNull(waMsg)
+        assertEquals("whatsapp_communications", waMsg?.collectorId)
+
+        val payment = NotificationClassifier.classify(
+            packageName = "com.revolut.revolut",
+            rawTitle = "Pagamento carta",
+            rawText = "Hai speso € 24,90 presso Trattoria Torino",
+        )
+        assertNotNull(payment)
+        assertEquals("financial_notifications", payment?.collectorId)
+        assertEquals(24.90, payment?.amount ?: 0.0, 0.001)
+        assertEquals("EUR", payment?.currency)
+    }
+
+    @Test
+    fun parsesWhatsAppExportAndSkipsOmittedMediaPlaceholders() {
+        val sampleLines = sequenceOf(
+            "15/06/24, 09:15 - Marco Rossi: Pronto per il turno in pista?",
+            "15/06/24, 09:16 - Dennis: Sì, arrivo tra 10 minuti!",
+            "15/06/24, 09:17 - Marco Rossi: <Media omessi>",
+        )
+
+        val parsed = WhatsAppExportImporter.parseExportLines(
+            lines = sampleLines,
+            selfAliases = setOf("Dennis"),
+        )
+
+        assertEquals(2, parsed.size)
+        assertEquals("whatsapp_communications", parsed[0].collectorId)
+        assertEquals("user_chat_export", parsed[0].acquisitionMethod)
+        assertEquals("complete", parsed[0].completenessLevel)
+        assertTrue(parsed[0].payloadJson.contains("\"direction\":\"incoming\""))
+        assertTrue(parsed[1].payloadJson.contains("\"direction\":\"outgoing\""))
+        assertEquals(64, parsed[0].contentHash.length)
+    }
+
+    @Test
+    fun serializesAndDeserializesMobileAgentV1BatchWireContract() {
+        val json = MobileAgentApiClient.defaultJson()
+        val record = MobileEvidenceRecord(
+            eventId = "sms:1024",
+            collectorId = "sms_messages",
+            acquisitionMethod = "telephony_provider",
+            completenessLevel = "complete",
+            occurredAt = "2026-12-21T18:30:00+01:00",
+            timezone = "Europe/Rome",
+            payload = buildJsonObject {
+                put("contact_name", "Nuria")
+                put("direction", "incoming")
+                put("message_excerpt", "Torno per cena alle 20")
+            },
+            contentHash = HashingUtils.sha256Hex("sms:1024"),
+        )
+
+        val encoded = json.encodeToString(
+            BatchSyncRequest(
+                batchUid = "batch-test-0001",
+                schemaVersion = "1.0",
+                records = listOf(record),
+            ),
+        )
+
+        assertTrue(encoded.contains("\"batch_uid\":\"batch-test-0001\""))
+        assertTrue(encoded.contains("\"collector_id\":\"sms_messages\""))
+        assertTrue(encoded.contains("\"completeness_level\":\"complete\""))
+
+        val serverResponseJson = """
+            {
+              "data": {
+                "batch_uid": "batch-test-0001",
+                "idempotent_replay": false,
+                "status": "processed",
+                "submitted_count": 1,
+                "accepted_count": 1,
+                "duplicate_count": 0,
+                "rejected_count": 0,
+                "processed_count": 1,
+                "accepted_event_ids": ["sms:1024"],
+                "duplicate_event_ids": [],
+                "rejected_records": []
+              }
+            }
+        """.trimIndent()
+
+        val decoded = json.decodeFromString<DataEnvelope<BatchSyncPayload>>(serverResponseJson)
+        assertEquals("processed", decoded.data.status)
+        assertEquals(listOf("sms:1024"), decoded.data.acceptedEventIds)
+    }
+}
