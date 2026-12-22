@@ -35,7 +35,7 @@ class CalendarCollector : EvidenceCollector {
     ): CollectorRunResult {
         val nowMs = System.currentTimeMillis()
         val startWindowMs = currentCursor?.toLongOrNull() ?: (nowMs - 30L * 24L * 3600L * 1000L)
-        val endWindowMs = nowMs + (7L * 24L * 3600L * 1000L)
+        val endWindowMs = nowMs
         val collected = mutableListOf<PendingEvidenceEntity>()
         var latestCapturedBegin = startWindowMs
 

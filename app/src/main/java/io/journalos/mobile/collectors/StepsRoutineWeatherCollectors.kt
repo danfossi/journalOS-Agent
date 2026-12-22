@@ -566,6 +566,7 @@ object DeviceRoutineAnalyzer {
 
         // Morning wake-up estimation
         var wakeMs: Long? = null
+        var sleepBedMs: Long? = null
         var wakeApp: String? = null
         var sleepMinutes: Int? = null
 
@@ -576,6 +577,7 @@ object DeviceRoutineAnalyzer {
         }
 
         if (validHcSleep != null) {
+            sleepBedMs = validHcSleep.startMs
             wakeMs = validHcSleep.endMs
             sleepMinutes = ((validHcSleep.endMs - validHcSleep.startMs) / 60_000L).toInt().coerceIn(120, 960)
             wakeApp = genuine.firstOrNull { it.timestampMs >= validHcSleep.endMs - 60_000L }?.packageName
@@ -639,17 +641,33 @@ object DeviceRoutineAnalyzer {
                 val pkg = chosen.endInteraction.packageName ?: overnightEvents.firstOrNull {
                     it.timestampMs >= finalEnd && !it.packageName.isNullOrBlank()
                 }?.packageName
+                val rawMins = ((finalEnd - precedingGlanceStart) / 60_000L).toInt()
+                val startTime = Instant.ofEpochMilli(precedingGlanceStart).atZone(zone).toLocalTime()
+                val startIsRealistic = startTime >= LocalTime.of(21, 30) || startTime <= LocalTime.of(5, 0)
                 wakeMs = finalEnd
                 wakeApp = pkg
-                sleepMinutes = ((finalEnd - precedingGlanceStart) / 60_000L).toInt().coerceIn(180, 840)
+                if (rawMins in 120..660) {
+                    sleepMinutes = rawMins
+                    if (startIsRealistic) {
+                        sleepBedMs = precedingGlanceStart
+                    }
+                }
             } else {
                 val anyGap = candidates.maxByOrNull { it.endMs - it.startMs }
                 if (anyGap != null) {
+                    val rawMins = ((anyGap.endMs - anyGap.startMs) / 60_000L).toInt()
+                    val startTime = Instant.ofEpochMilli(anyGap.startMs).atZone(zone).toLocalTime()
+                    val startIsRealistic = startTime >= LocalTime.of(21, 30) || startTime <= LocalTime.of(5, 0)
                     wakeMs = anyGap.endMs
                     wakeApp = anyGap.endInteraction.packageName ?: overnightEvents.firstOrNull {
                         it.timestampMs >= anyGap.endMs && !it.packageName.isNullOrBlank()
                     }?.packageName
-                    sleepMinutes = ((anyGap.endMs - anyGap.startMs) / 60_000L).toInt().coerceIn(180, 840)
+                    if (rawMins in 120..660) {
+                        sleepMinutes = rawMins
+                        if (startIsRealistic) {
+                            sleepBedMs = anyGap.startMs
+                        }
+                    }
                 } else {
                     val fallbackStart = day.atTime(LocalTime.of(5, 0)).atZone(zone).toInstant().toEpochMilli()
                     val fallbackEnd = min(nowMs, day.atTime(LocalTime.of(13, 30)).atZone(zone).toInstant().toEpochMilli())
@@ -683,6 +701,7 @@ object DeviceRoutineAnalyzer {
         return DeviceRoutineCollector.DayRoutine(
             wakeUpTime = wakeMs?.let { hhMm.format(Instant.ofEpochMilli(it)) },
             bedtime = bedMs?.let { hhMm.format(Instant.ofEpochMilli(it)) },
+            sleepBedtime = sleepBedMs?.let { hhMm.format(Instant.ofEpochMilli(it)) },
             estimatedSleepMinutes = sleepMinutes,
             unlockCount = dayUnlocks,
             firstApp = wakeApp,
@@ -776,6 +795,7 @@ class DeviceRoutineCollector : EvidenceCollector {
             val payload = buildJsonObject {
                 put("logical_date", day.toString())
                 routine.wakeUpTime?.let { put("wake_up_time", it) }
+                routine.sleepBedtime?.let { put("sleep_bedtime", it) }
                 routine.bedtime?.let { put("bedtime", it) }
                 routine.estimatedSleepMinutes?.let { put("estimated_sleep_minutes", it) }
                 put("unlock_count", routine.unlockCount)
@@ -819,6 +839,7 @@ class DeviceRoutineCollector : EvidenceCollector {
     data class DayRoutine(
         val wakeUpTime: String?,
         val bedtime: String?,
+        val sleepBedtime: String? = null,
         val estimatedSleepMinutes: Int?,
         val unlockCount: Int,
         val firstApp: String?,
@@ -934,6 +955,7 @@ class WeatherContextCollector : EvidenceCollector {
 
         for (i in dates.indices) {
             val dStr = dates[i].jsonPrimitive.content
+            if (LocalDate.parse(dStr).isAfter(LocalDate.now(zone))) continue
             val code = codes.getOrNull(i)?.jsonPrimitive?.intOrNull ?: 3
             val maxC = maxArr.getOrNull(i)?.jsonPrimitive?.doubleOrNull ?: continue
             val minC = minArr.getOrNull(i)?.jsonPrimitive?.doubleOrNull ?: continue

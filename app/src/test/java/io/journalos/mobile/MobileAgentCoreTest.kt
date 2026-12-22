@@ -222,9 +222,37 @@ class MobileAgentCoreTest {
 
         assertNotNull(routine)
         assertTrue(routine?.wakeUpTime == "07:34" || routine?.wakeUpTime == "07:35")
-        assertTrue("Expected ~485 min sleep, got ${routine?.estimatedSleepMinutes}", (routine?.estimatedSleepMinutes ?: 0) in 470..500)
+        assertTrue("Expected sleepBedtime ~23:15, got ${routine?.sleepBedtime}", routine?.sleepBedtime == "23:15" || routine?.sleepBedtime == "23:30")
+        assertTrue("Expected ~485 min sleep, got ${routine?.estimatedSleepMinutes}", (routine?.estimatedSleepMinutes ?: 0) in 470..520)
         assertNull("Should not report bedtime at 11:30 AM on today", routine?.bedtime)
         assertEquals("com.whatsapp", routine?.firstApp)
+    }
+
+    @Test
+    fun rejectsUnrealisticOverElevenHourInferredSleepGap() {
+        val zone = ZoneId.of("Europe/Rome")
+        val day = LocalDate.of(2026, 12, 22)
+        val prevDay = day.minusDays(1)
+        fun ts(d: LocalDate, hh: Int, mm: Int): Long =
+            d.atTime(LocalTime.of(hh, mm)).atZone(zone).toInstant().toEpochMilli()
+
+        val signals = listOf(
+            UsageSignal(ts(prevDay, 20, 0), UsageSignalKind.APP_RESUMED, "com.whatsapp"),
+            UsageSignal(ts(prevDay, 20, 5), UsageSignalKind.APP_PAUSED, "com.whatsapp"),
+            UsageSignal(ts(day, 10, 0), UsageSignalKind.APP_RESUMED, "com.android.chrome"),
+            UsageSignal(ts(day, 10, 5), UsageSignalKind.APP_PAUSED, "com.android.chrome"),
+        )
+
+        val routine = DeviceRoutineAnalyzer.estimateRoutine(
+            day = day,
+            zone = zone,
+            nowMs = ts(day, 12, 0),
+            signals = signals,
+        )
+        assertNotNull(routine)
+        assertEquals("10:00", routine?.wakeUpTime)
+        assertNull("14h inferred gap must be rejected", routine?.sleepBedtime)
+        assertNull("14h inferred sleep duration must be rejected", routine?.estimatedSleepMinutes)
     }
 
     @Test

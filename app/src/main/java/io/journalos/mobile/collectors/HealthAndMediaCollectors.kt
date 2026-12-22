@@ -378,6 +378,8 @@ class PersonalMediaCollector : EvidenceCollector {
                     put("size_bytes", size)
                     put("width", width)
                     put("height", height)
+                    put("media_store_id", mediaId)
+                    put("content_uri", uri.toString())
                     put("summary", "Foto $name (${width}x$height)")
                     if (latLon != null) {
                         put("latitude", latLon.first)

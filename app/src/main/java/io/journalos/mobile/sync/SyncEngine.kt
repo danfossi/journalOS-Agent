@@ -1,6 +1,15 @@
 package io.journalos.mobile.sync
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.net.Uri
+import kotlinx.serialization.json.jsonPrimitive
+import java.io.File
+import java.io.FileOutputStream
+import kotlin.math.max
 import io.journalos.mobile.collectors.ActivityRecognitionCollector
 import io.journalos.mobile.collectors.AppUsageCollector
 import io.journalos.mobile.collectors.CalendarCollector
@@ -226,6 +235,9 @@ class SyncEngine(
                             collectorId = null,
                             message = "Batch $batchUid: accettati=${payload.acceptedCount}, duplicati=${payload.duplicateCount}, rifiutati=${payload.rejectedCount}",
                         )
+
+                        // Upload actual JPEG bytes for synced personal_media photos so attachments appear in JournalOS UI
+                        uploadPendingMediaPhotos(pending.filter { it.collectorId == "personal_media" && it.eventId.startsWith("media:img:") })
                     }
                     is ApiResult.DeviceRevoked -> {
                         handleRevocation(res.message)
@@ -270,6 +282,85 @@ class SyncEngine(
             _isSyncing.value = false
         }
     }
+
+    private suspend fun uploadPendingMediaPhotos(mediaItems: List<PendingEvidenceEntity>) {
+        if (mediaItems.isEmpty()) return
+        if (credentialStore.state.value.wifiOnlyMedia && !isOnWifi()) {
+            return
+        }
+
+        val prefs = appContext.getSharedPreferences("journalos_uploaded_media", Context.MODE_PRIVATE)
+        val uploaded = prefs.getStringSet("ids", emptySet())?.toMutableSet() ?: mutableSetOf()
+        var uploadedNow = 0
+
+        for (item in mediaItems) {
+            if (uploadedNow >= 10) break
+            if (item.eventId in uploaded) continue
+
+            val payloadObj = runCatching {
+                apiClient.json.decodeFromString<JsonObject>(item.payloadJson)
+            }.getOrNull() ?: continue
+
+            val uriStr = payloadObj["content_uri"]?.jsonPrimitive?.content ?: continue
+            val filename = payloadObj["filename"]?.jsonPrimitive?.content?.ifBlank { "photo.jpg" } ?: "photo.jpg"
+
+            val tempFile = createCompressedJpegTempFile(Uri.parse(uriStr), filename) ?: continue
+            try {
+                val sha = HashingUtils.sha256File(tempFile)
+                val res = apiClient.uploadMediaDirect(
+                    file = tempFile,
+                    mimeType = "image/jpeg",
+                    mediaKind = "photo",
+                    uploadUid = "mob-${item.eventId}",
+                    sha256Hex = sha,
+                    occurredAtIso = item.occurredAt,
+                    caption = filename,
+                )
+                if (res is ApiResult.Success) {
+                    uploaded.add(item.eventId)
+                    uploadedNow++
+                }
+            } finally {
+                runCatching { tempFile.delete() }
+            }
+        }
+
+        if (uploadedNow > 0) {
+            prefs.edit().putStringSet("ids", uploaded).apply()
+            log("INFO", "MEDIA", "personal_media", "Caricate $uploadedNow foto allegate su JournalOS")
+        }
+    }
+
+    private fun isOnWifi(): Boolean {
+        val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
+        val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return false
+        return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+    }
+
+    private fun createCompressedJpegTempFile(uri: Uri, originalName: String): File? = runCatching {
+        val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        appContext.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, boundsOpts) }
+        val maxDim = max(boundsOpts.outWidth, boundsOpts.outHeight)
+        if (maxDim <= 0) return null
+
+        var sample = 1
+        while (maxDim / sample > 1600) {
+            sample *= 2
+        }
+
+        val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
+        val bitmap = appContext.contentResolver.openInputStream(uri)?.use {
+            BitmapFactory.decodeStream(it, null, decodeOpts)
+        } ?: return null
+
+        val safeBase = originalName.substringBeforeLast(".").replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "photo" }
+        val outFile = File(appContext.cacheDir, "upload_${safeBase}_${System.currentTimeMillis()}.jpg")
+        FileOutputStream(outFile).use { fos ->
+            bitmap.compress(Bitmap.CompressFormat.JPEG, 82, fos)
+        }
+        bitmap.recycle()
+        outFile.takeIf { it.exists() && it.length() in 1..(15L * 1024L * 1024L) }
+    }.getOrNull()
 
     private suspend fun handleRevocation(reason: String) {
         credentialStore.markRevoked(true)
