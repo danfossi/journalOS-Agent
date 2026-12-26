@@ -34,7 +34,7 @@ class JournalOsApplication : Application() {
         )
 
         val snap = credentialStore.state.value
-        if (snap.isPaired && !snap.isRevoked) {
+        if (snap.isPaired && !snap.isRevoked && !snap.isDisconnected) {
             SyncScheduler.schedulePeriodic(this, snap.syncIntervalMinutes)
         }
     }

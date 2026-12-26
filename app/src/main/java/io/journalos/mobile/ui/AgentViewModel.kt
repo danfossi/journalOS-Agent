@@ -3,6 +3,7 @@ package io.journalos.mobile.ui
 import android.app.Application
 import android.net.Uri
 import android.os.Build
+import android.webkit.CookieManager
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import io.journalos.mobile.BuildConfig
@@ -11,6 +12,7 @@ import io.journalos.mobile.collectors.CollectorCatalog
 import io.journalos.mobile.collectors.TodayTelemetryHelper
 import io.journalos.mobile.collectors.TodayTelemetrySnapshot
 import io.journalos.mobile.collectors.WhatsAppExportImporter
+import io.journalos.mobile.core.auth.CredentialStore
 import io.journalos.mobile.core.auth.PairingSnapshot
 import io.journalos.mobile.core.db.CollectorCheckpointEntity
 import io.journalos.mobile.core.db.QueueStatusCounts
@@ -66,6 +68,12 @@ class AgentViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _isLoadingWebSession = MutableStateFlow(false)
     val isLoadingWebSession: StateFlow<Boolean> = _isLoadingWebSession.asStateFlow()
+
+    private val _isTestingServer = MutableStateFlow(false)
+    val isTestingServer: StateFlow<Boolean> = _isTestingServer.asStateFlow()
+
+    private val _serverTestMessage = MutableStateFlow<String?>(null)
+    val serverTestMessage: StateFlow<String?> = _serverTestMessage.asStateFlow()
 
     fun refreshTodayTelemetry() {
         _todayTelemetry.value = TodayTelemetryHelper.readSnapshot(app)
@@ -306,12 +314,156 @@ class AgentViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun testServerConnection(hostOrUrl: String, port: String) {
+        val targetUrl = CredentialStore.buildServerBaseUrl(hostOrUrl, port)
+        if (targetUrl.isBlank()) {
+            _serverTestMessage.value = "Inserisci un indirizzo server valido."
+            return
+        }
+        viewModelScope.launch {
+            _isTestingServer.value = true
+            _serverTestMessage.value = null
+            try {
+                when (val res = app.apiClient.fetchMeta(targetUrl)) {
+                    is ApiResult.Success -> {
+                        _serverTestMessage.value = "Connessione riuscita a $targetUrl (API v${res.data.apiVersion})"
+                    }
+                    is ApiResult.NetworkError -> {
+                        _serverTestMessage.value = "Errore di connessione verso $targetUrl: ${res.message}"
+                    }
+                    is ApiResult.HttpError -> {
+                        _serverTestMessage.value = "Server raggiungibile ma HTTP ${res.httpCode}: ${res.message}"
+                    }
+                    else -> {
+                        _serverTestMessage.value = "Risposta inattesa dal server $targetUrl"
+                    }
+                }
+            } finally {
+                _isTestingServer.value = false
+            }
+        }
+    }
+
+    fun saveServerEndpoint(hostOrUrl: String, port: String) {
+        val targetUrl = CredentialStore.buildServerBaseUrl(hostOrUrl, port)
+        if (targetUrl.isBlank()) {
+            _bannerMessage.value = "Inserisci un URL/IP server valido."
+            return
+        }
+        viewModelScope.launch {
+            _isBusyPairing.value = true
+            _serverTestMessage.value = null
+            try {
+                val prevUrl = app.credentialStore.serverBaseUrl
+                app.credentialStore.updateServerEndpoint(hostOrUrl, port)
+                _webSession.value = null
+                runCatching { CookieManager.getInstance().removeAllCookies(null) }
+
+                val currentToken = app.credentialStore.deviceToken
+                if (currentToken.isNullOrBlank()) {
+                    _bannerMessage.value = "Indirizzo server aggiornato a $targetUrl. Effettua il collegamento."
+                    return@launch
+                }
+
+                when (val devRes = app.apiClient.verifyTokenAndFetchDevice(targetUrl, currentToken)) {
+                    is ApiResult.Success -> {
+                        val dev = devRes.data.device
+                        app.credentialStore.savePairing(
+                            rawServerUrl = targetUrl,
+                            token = currentToken,
+                            resolvedDeviceUid = dev.deviceUid,
+                            resolvedDeviceName = dev.name,
+                            journalId = dev.journalId,
+                            aiConsent = dev.aiProcessingConsent,
+                        )
+                        SyncScheduler.schedulePeriodic(app, app.credentialStore.state.value.syncIntervalMinutes)
+                        _bannerMessage.value = "Server aggiornato e connesso: $targetUrl (Journal #${dev.journalId})"
+                        app.syncEngine.log("INFO", "SETTINGS", null, "Endpoint server aggiornato: $prevUrl -> $targetUrl")
+                    }
+                    is ApiResult.Unauthorized, is ApiResult.DeviceRevoked -> {
+                        SyncScheduler.cancelAll(app)
+                        app.credentialStore.setDisconnected(true)
+                        _bannerMessage.value = "Server impostato su $targetUrl. Il vecchio token non è valido su questo server: ricollegati qui sotto."
+                        app.syncEngine.log("WARN", "SETTINGS", null, "Cambio server a $targetUrl: token precedente non valido, sync in pausa")
+                    }
+                    is ApiResult.NetworkError -> {
+                        _bannerMessage.value = "Indirizzo salvato ($targetUrl), ma server non raggiungibile ora: ${devRes.message}"
+                    }
+                    else -> {
+                        _bannerMessage.value = "Indirizzo salvato su $targetUrl."
+                    }
+                }
+            } finally {
+                _isBusyPairing.value = false
+            }
+        }
+    }
+
+    fun disconnectServer() {
+        SyncScheduler.cancelAll(app)
+        app.credentialStore.setDisconnected(true)
+        _webSession.value = null
+        runCatching { CookieManager.getInstance().removeAllCookies(null) }
+        viewModelScope.launch {
+            app.syncEngine.log("WARN", "SETTINGS", null, "Scollegato temporaneamente dal server ${app.credentialStore.serverBaseUrl} (coda locale preservata)")
+        }
+        _bannerMessage.value = "Scollegato dal server. Sync in pausa (coda locale e configurazione salvate)."
+    }
+
+    fun reconnectServer() {
+        val targetUrl = app.credentialStore.serverBaseUrl
+        val token = app.credentialStore.deviceToken
+        if (targetUrl.isBlank() || token.isNullOrBlank()) {
+            _bannerMessage.value = "Configura URL server e credenziali per collegarti."
+            return
+        }
+        viewModelScope.launch {
+            _isBusyPairing.value = true
+            try {
+                when (val devRes = app.apiClient.verifyTokenAndFetchDevice(targetUrl, token)) {
+                    is ApiResult.Success -> {
+                        val dev = devRes.data.device
+                        app.credentialStore.savePairing(
+                            rawServerUrl = targetUrl,
+                            token = token,
+                            resolvedDeviceUid = dev.deviceUid,
+                            resolvedDeviceName = dev.name,
+                            journalId = dev.journalId,
+                            aiConsent = dev.aiProcessingConsent,
+                        )
+                        SyncScheduler.schedulePeriodic(app, app.credentialStore.state.value.syncIntervalMinutes)
+                        _bannerMessage.value = "Ricollegato a $targetUrl."
+                        app.syncEngine.log("INFO", "SETTINGS", null, "Ricollegato al server $targetUrl")
+                        app.syncEngine.runFullCycle(trigger = "reconnect")
+                    }
+                    is ApiResult.DeviceRevoked -> {
+                        app.credentialStore.markRevoked(true)
+                        _bannerMessage.value = "Token revocato sul server. Esegui una nuova associazione."
+                    }
+                    is ApiResult.Unauthorized -> {
+                        _bannerMessage.value = "Token non accettato da $targetUrl. Inserisci nuove credenziali qui sotto."
+                    }
+                    is ApiResult.NetworkError -> {
+                        _bannerMessage.value = "Impossibile ricollegarsi a $targetUrl: ${devRes.message}"
+                    }
+                    else -> {
+                        _bannerMessage.value = "Riconnessione fallita verso $targetUrl."
+                    }
+                }
+            } finally {
+                _isBusyPairing.value = false
+            }
+        }
+    }
+
     fun unpairDevice() {
         viewModelScope.launch {
             runCatching { app.apiClient.revokeSelf() }
             SyncScheduler.cancelAll(app)
+            _webSession.value = null
+            runCatching { CookieManager.getInstance().removeAllCookies(null) }
             app.credentialStore.clearPairing()
-            app.syncEngine.log("WARN", "PAIRING", null, "Dispositivo scollegato dall'utente")
+            app.syncEngine.log("WARN", "PAIRING", null, "Dispositivo revocato e scollegato dall'utente")
         }
     }
 }

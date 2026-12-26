@@ -13,8 +13,10 @@ import java.util.UUID
 data class PairingSnapshot(
     val isPaired: Boolean,
     val isRevoked: Boolean,
+    val isDisconnected: Boolean,
     val serverBaseUrl: String,
     val apiBaseUrl: String,
+    val savedServers: List<String>,
     val deviceUid: String,
     val deviceName: String,
     val journalId: Int?,
@@ -40,8 +42,21 @@ class CredentialStore(context: Context) {
     val isRevoked: Boolean
         get() = prefs.getBoolean(KEY_IS_REVOKED, false)
 
+    val isDisconnected: Boolean
+        get() = prefs.getBoolean(KEY_IS_DISCONNECTED, false)
+
     val serverBaseUrl: String
         get() = prefs.getString(KEY_SERVER_BASE_URL, "").orEmpty()
+
+    val savedServers: List<String>
+        get() {
+            val raw = prefs.getString(KEY_SAVED_SERVERS, "").orEmpty()
+            return raw.split("\n")
+                .map { normalizeRootUrl(it) }
+                .filter { it.isNotBlank() }
+                .distinct()
+                .take(8)
+        }
 
     val apiBaseUrl: String
         get() = normalizeApiBaseUrl(serverBaseUrl)
@@ -69,8 +84,10 @@ class CredentialStore(context: Context) {
         aiConsent: Boolean = true,
     ) {
         val cleanRoot = normalizeRootUrl(rawServerUrl)
+        val updatedServers = (listOf(cleanRoot) + savedServers).distinct().take(8)
         prefs.edit().apply {
             putString(KEY_SERVER_BASE_URL, cleanRoot)
+            putString(KEY_SAVED_SERVERS, updatedServers.joinToString("\n"))
             putString(KEY_DEVICE_TOKEN, token.trim())
             if (!resolvedDeviceUid.isNullOrBlank()) {
                 putString(KEY_DEVICE_UID, resolvedDeviceUid.trim())
@@ -83,7 +100,29 @@ class CredentialStore(context: Context) {
             }
             putBoolean(KEY_AI_CONSENT, aiConsent)
             putBoolean(KEY_IS_REVOKED, false)
+            putBoolean(KEY_IS_DISCONNECTED, false)
         }.apply()
+        refreshState()
+    }
+
+    fun updateServerEndpoint(hostOrUrl: String, portInput: String): String {
+        val cleanRoot = buildServerBaseUrl(hostOrUrl, portInput)
+        val updatedServers = if (cleanRoot.isNotBlank()) {
+            (listOf(cleanRoot) + savedServers).distinct().take(8)
+        } else {
+            savedServers
+        }
+        prefs.edit()
+            .putString(KEY_SERVER_BASE_URL, cleanRoot)
+            .putString(KEY_SAVED_SERVERS, updatedServers.joinToString("\n"))
+            .putBoolean(KEY_IS_REVOKED, false)
+            .apply()
+        refreshState()
+        return cleanRoot
+    }
+
+    fun setDisconnected(disconnected: Boolean) {
+        prefs.edit().putBoolean(KEY_IS_DISCONNECTED, disconnected).apply()
         refreshState()
     }
 
@@ -105,6 +144,7 @@ class CredentialStore(context: Context) {
             .remove(KEY_DEVICE_TOKEN)
             .remove(KEY_JOURNAL_ID)
             .putBoolean(KEY_IS_REVOKED, false)
+            .putBoolean(KEY_IS_DISCONNECTED, false)
             .apply()
         refreshState()
     }
@@ -149,8 +189,10 @@ class CredentialStore(context: Context) {
         return PairingSnapshot(
             isPaired = token != null && rawUrl.isNotBlank(),
             isRevoked = prefs.getBoolean(KEY_IS_REVOKED, false),
+            isDisconnected = prefs.getBoolean(KEY_IS_DISCONNECTED, false),
             serverBaseUrl = rawUrl,
             apiBaseUrl = normalizeApiBaseUrl(rawUrl),
+            savedServers = savedServers,
             deviceUid = deviceUid,
             deviceName = deviceName,
             journalId = jId,
@@ -164,11 +206,13 @@ class CredentialStore(context: Context) {
     companion object {
         private const val PREFS_FILE = "journalos_agent_secure_prefs"
         private const val KEY_SERVER_BASE_URL = "server_base_url"
+        private const val KEY_SAVED_SERVERS = "saved_servers"
         private const val KEY_DEVICE_TOKEN = "device_token"
         private const val KEY_DEVICE_UID = "device_uid"
         private const val KEY_DEVICE_NAME = "device_name"
         private const val KEY_JOURNAL_ID = "journal_id"
         private const val KEY_IS_REVOKED = "is_revoked"
+        private const val KEY_IS_DISCONNECTED = "is_disconnected"
         private const val KEY_AI_CONSENT = "ai_processing_consent"
         private const val KEY_SYNC_INTERVAL_MIN = "sync_interval_minutes"
         private const val KEY_MAX_BATCH_SIZE = "max_batch_size"
@@ -187,6 +231,44 @@ class CredentialStore(context: Context) {
         fun normalizeApiBaseUrl(raw: String): String {
             val root = normalizeRootUrl(raw)
             return if (root.isEmpty()) "" else "$root/api/mobile-agent/v1"
+        }
+
+        fun splitUrlAndPort(serverBaseUrl: String): Pair<String, String> {
+            val normalized = normalizeRootUrl(serverBaseUrl)
+            if (normalized.isEmpty()) return "" to "8000"
+            val schemeEnd = normalized.indexOf("://")
+            val scheme = if (schemeEnd > 0) normalized.substring(0, schemeEnd + 3) else "http://"
+            val authority = if (schemeEnd > 0) normalized.substring(schemeEnd + 3) else normalized
+            val hostPart = authority.substringBefore('/')
+            val lastColon = hostPart.lastIndexOf(':')
+            return if (lastColon > 0 && !hostPart.endsWith("]")) {
+                val host = hostPart.substring(0, lastColon)
+                val port = hostPart.substring(lastColon + 1).filter { it.isDigit() }
+                (scheme + host) to port
+            } else {
+                (scheme + hostPart) to ""
+            }
+        }
+
+        fun buildServerBaseUrl(hostOrUrl: String, portInput: String): String {
+            val raw = normalizeRootUrl(hostOrUrl)
+            if (raw.isEmpty()) return ""
+            val schemeEnd = raw.indexOf("://")
+            val scheme = if (schemeEnd > 0) raw.substring(0, schemeEnd + 3) else "http://"
+            val authorityAndPath = if (schemeEnd > 0) raw.substring(schemeEnd + 3) else raw
+            val hostAndExistingPort = authorityAndPath.substringBefore('/')
+            val pathSuffix = authorityAndPath.substringAfter('/', missingDelimiterValue = "").let {
+                if (it.isNotEmpty()) "/$it" else ""
+            }
+            val cleanHost = if (hostAndExistingPort.contains(':') && !hostAndExistingPort.endsWith("]")) {
+                hostAndExistingPort.substringBeforeLast(':')
+            } else {
+                hostAndExistingPort
+            }
+            val cleanPort = portInput.trim().filter { it.isDigit() }
+            val portNum = cleanPort.toIntOrNull()
+            val portSuffix = if (portNum != null && portNum in 1..65535) ":$portNum" else ""
+            return normalizeRootUrl("$scheme$cleanHost$portSuffix$pathSuffix")
         }
 
         private fun createSecurePrefs(context: Context): SharedPreferences {

@@ -39,7 +39,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Warning
@@ -98,6 +100,7 @@ import io.journalos.mobile.collectors.CollectorSpec
 import io.journalos.mobile.collectors.HealthConnectCollector
 import io.journalos.mobile.collectors.JournalNotificationListenerService
 import io.journalos.mobile.collectors.SpecialPermissionKind
+import io.journalos.mobile.core.auth.CredentialStore
 import io.journalos.mobile.core.db.CollectorCheckpointEntity
 import io.journalos.mobile.core.db.SyncLogEntity
 import java.text.SimpleDateFormat
@@ -279,13 +282,32 @@ private fun DashboardScaffold(
     bannerMessage: String?,
 ) {
     var selectedTab by remember { mutableIntStateOf(0) }
+    val pairing by viewModel.pairingState.collectAsStateWithLifecycle()
 
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("JournalOS v${BuildConfig.VERSION_NAME}") },
+                title = {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text("JournalOS v${BuildConfig.VERSION_NAME}")
+                        if (pairing.isDisconnected) {
+                            Icon(
+                                Icons.Default.CloudOff,
+                                contentDescription = "Scollegato",
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                },
                 actions = {
-                    TextButton(onClick = viewModel::triggerManualSync) {
+                    TextButton(
+                        onClick = viewModel::triggerManualSync,
+                        enabled = !pairing.isDisconnected,
+                    ) {
                         Icon(Icons.Default.Refresh, contentDescription = "Sync")
                         Text(" Sync", modifier = Modifier.padding(start = 4.dp))
                     }
@@ -312,7 +334,7 @@ private fun DashboardScaffold(
                 NavigationBarItem(
                     selected = selectedTab == 2,
                     onClick = { selectedTab = 2 },
-                    icon = { Icon(Icons.Default.Settings, contentDescription = null) },
+                    icon = { Icon(Icons.Default.Build, contentDescription = null) },
                     label = { Text("Connector") },
                 )
                 NavigationBarItem(
@@ -320,6 +342,12 @@ private fun DashboardScaffold(
                     onClick = { selectedTab = 3 },
                     icon = { Icon(Icons.AutoMirrored.Filled.List, contentDescription = null) },
                     label = { Text("Log") },
+                )
+                NavigationBarItem(
+                    selected = selectedTab == 4,
+                    onClick = { selectedTab = 4 },
+                    icon = { Icon(Icons.Default.Settings, contentDescription = null) },
+                    label = { Text("Impost.") },
                 )
             }
         },
@@ -339,10 +367,11 @@ private fun DashboardScaffold(
             }
 
             when (selectedTab) {
-                0 -> JournalOsPortalTab(viewModel)
+                0 -> JournalOsPortalTab(viewModel, onOpenSettings = { selectedTab = 4 })
                 1 -> StatusOverviewTab(viewModel)
                 2 -> CollectorsConfigTab(viewModel)
                 3 -> LogsAndDiagnosticsTab(viewModel)
+                4 -> SettingsTab(viewModel)
             }
         }
     }
@@ -350,11 +379,49 @@ private fun DashboardScaffold(
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
-private fun JournalOsPortalTab(viewModel: AgentViewModel) {
+private fun JournalOsPortalTab(viewModel: AgentViewModel, onOpenSettings: () -> Unit) {
     val context = LocalContext.current
     val pairing by viewModel.pairingState.collectAsStateWithLifecycle()
     val webSession by viewModel.webSession.collectAsStateWithLifecycle()
     val isLoadingSession by viewModel.isLoadingWebSession.collectAsStateWithLifecycle()
+
+    if (pairing.isDisconnected) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(24.dp),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Icon(
+                Icons.Default.CloudOff,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.error,
+                modifier = Modifier.size(48.dp),
+            )
+            Spacer(modifier = Modifier.height(12.dp))
+            Text(
+                text = "Scollegato dal Server",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = "Server configurato: ${pairing.serverBaseUrl.ifBlank { "—" }}\nLa sincronizzazione automatica è in pausa e i dati in coda locale sono al sicuro.",
+                style = MaterialTheme.typography.bodySmall,
+            )
+            Spacer(modifier = Modifier.height(16.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = viewModel::reconnectServer) {
+                    Text("Ricollega Ora")
+                }
+                OutlinedButton(onClick = onOpenSettings) {
+                    Text("Impostazioni")
+                }
+            }
+        }
+        return
+    }
 
     val sections = remember {
         listOf(
@@ -364,6 +431,7 @@ private fun JournalOsPortalTab(viewModel: AgentViewModel) {
             "analytics" to "Analytics",
             "intelligence" to "Intelligence",
             "search" to "Ricerca",
+            "people" to "Persone",
             "graph" to "Grafo",
             "reports" to "Report",
             "goals" to "Obiettivi",
@@ -998,6 +1066,307 @@ private fun LogItemRow(entry: SyncLogEntity, formatter: SimpleDateFormat) {
                 style = MaterialTheme.typography.bodySmall,
             )
         }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SettingsTab(viewModel: AgentViewModel) {
+    val pairing by viewModel.pairingState.collectAsStateWithLifecycle()
+    val isBusy by viewModel.isBusyPairing.collectAsStateWithLifecycle()
+    val isTesting by viewModel.isTestingServer.collectAsStateWithLifecycle()
+    val testMsg by viewModel.serverTestMessage.collectAsStateWithLifecycle()
+
+    val initialSplit = remember(pairing.serverBaseUrl) {
+        CredentialStore.splitUrlAndPort(pairing.serverBaseUrl)
+    }
+    var serverHost by remember(pairing.serverBaseUrl) { mutableStateOf(initialSplit.first) }
+    var serverPort by remember(pairing.serverBaseUrl) { mutableStateOf(initialSplit.second) }
+    var showReauthForm by remember { mutableStateOf(false) }
+    var authTab by remember { mutableIntStateOf(0) }
+    var tokenInput by remember { mutableStateOf("") }
+    var emailInput by remember { mutableStateOf("") }
+    var passwordInput by remember { mutableStateOf("") }
+    var deviceNameInput by remember(pairing.deviceName) { mutableStateOf(pairing.deviceName) }
+    var showRevokeDialog by remember { mutableStateOf(false) }
+
+    val previewUrl = remember(serverHost, serverPort) {
+        CredentialStore.buildServerBaseUrl(serverHost, serverPort)
+    }
+
+    if (showRevokeDialog) {
+        AlertDialog(
+            onDismissRequest = { showRevokeDialog = false },
+            title = { Text("Revoca Token & Reset") },
+            text = { Text("Questa operazione revoca permanentemente il token sul server attuale e disassocia il telefono. Per sospendere temporaneamente o cambiare server usa invece \"Scollega dal Server\".") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showRevokeDialog = false
+                        viewModel.unpairDevice()
+                    },
+                ) {
+                    Text("Revoca & Reset", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRevokeDialog = false }) {
+                    Text("Annulla")
+                }
+            },
+        )
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        // Server Connection Status Card
+        Card(
+            colors = CardDefaults.cardColors(
+                containerColor = if (pairing.isDisconnected) {
+                    MaterialTheme.colorScheme.errorContainer
+                } else {
+                    MaterialTheme.colorScheme.primaryContainer
+                },
+            ),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = if (pairing.isDisconnected) "Stato: SCOLLEGATO (Sync in pausa)" else "Stato: CONNESSO",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    text = "Server attivo: ${pairing.serverBaseUrl.ifBlank { "non configurato" }}",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace,
+                )
+                Text(
+                    text = "Dispositivo: ${pairing.deviceName} · Journal #${pairing.journalId ?: 1}",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (pairing.isDisconnected) {
+                        Button(
+                            onClick = viewModel::reconnectServer,
+                            enabled = !isBusy,
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("Ricollega Ora")
+                        }
+                    } else {
+                        OutlinedButton(
+                            onClick = viewModel::disconnectServer,
+                            enabled = !isBusy,
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("Scollega dal Server")
+                        }
+                    }
+                }
+            }
+        }
+
+        // Server URL & Port Card
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Configurazione Server (URL & Porta)",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    text = "Modifica indirizzo IP/dominio e porta per passare facilmente tra server demo e produzione.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedTextField(
+                        value = serverHost,
+                        onValueChange = { serverHost = it },
+                        label = { Text("URL / IP Server") },
+                        placeholder = { Text("http://192.168.33.170") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    OutlinedTextField(
+                        value = serverPort,
+                        onValueChange = { value -> serverPort = value.filter { it.isDigit() }.take(5) },
+                        label = { Text("Porta") },
+                        placeholder = { Text("8000") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        singleLine = true,
+                        modifier = Modifier.weight(0.42f),
+                    )
+                }
+
+                if (previewUrl.isNotBlank()) {
+                    Text(
+                        text = "Endpoint risultante: $previewUrl",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                }
+
+                if (pairing.savedServers.isNotEmpty()) {
+                    Text(
+                        text = "Server recenti:",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        pairing.savedServers.forEach { saved ->
+                            AssistChip(
+                                onClick = {
+                                    val pair = CredentialStore.splitUrlAndPort(saved)
+                                    serverHost = pair.first
+                                    serverPort = pair.second
+                                },
+                                label = { Text(saved, style = MaterialTheme.typography.labelSmall) },
+                            )
+                        }
+                    }
+                }
+
+                if (!testMsg.isNullOrBlank()) {
+                    Text(
+                        text = testMsg!!,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (testMsg!!.startsWith("Connessione riuscita")) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.error
+                        },
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = { viewModel.testServerConnection(serverHost, serverPort) },
+                        enabled = !isTesting && !isBusy && previewUrl.isNotBlank(),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        if (isTesting) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        } else {
+                            Text("Testa")
+                        }
+                    }
+                    Button(
+                        onClick = { viewModel.saveServerEndpoint(serverHost, serverPort) },
+                        enabled = !isBusy && previewUrl.isNotBlank(),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        if (isBusy) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        } else {
+                            Text("Salva & Applica")
+                        }
+                    }
+                }
+            }
+        }
+
+        // Authenticate / Switch credentials on target server
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "Collega Credenziali su questo Server",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    TextButton(onClick = { showReauthForm = !showReauthForm }) {
+                        Text(if (showReauthForm) "Chiudi" else "Apri")
+                    }
+                }
+                if (showReauthForm || pairing.isDisconnected) {
+                    TabRow(selectedTabIndex = authTab) {
+                        Tab(selected = authTab == 0, onClick = { authTab = 0 }, text = { Text("Device Token") })
+                        Tab(selected = authTab == 1, onClick = { authTab = 1 }, text = { Text("Email & Password") })
+                    }
+                    if (authTab == 0) {
+                        OutlinedTextField(
+                            value = tokenInput,
+                            onValueChange = { tokenInput = it },
+                            label = { Text("Device Bearer Token") },
+                            placeholder = { Text("1|...") },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Button(
+                            onClick = { viewModel.pairWithIssuedToken(previewUrl, tokenInput) },
+                            enabled = !isBusy && previewUrl.isNotBlank() && tokenInput.isNotBlank(),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Collega via Token")
+                        }
+                    } else {
+                        OutlinedTextField(
+                            value = deviceNameInput,
+                            onValueChange = { deviceNameInput = it },
+                            label = { Text("Nome Dispositivo") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        OutlinedTextField(
+                            value = emailInput,
+                            onValueChange = { emailInput = it },
+                            label = { Text("Email JournalOS") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        OutlinedTextField(
+                            value = passwordInput,
+                            onValueChange = { passwordInput = it },
+                            label = { Text("Password") },
+                            visualTransformation = PasswordVisualTransformation(),
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Button(
+                            onClick = { viewModel.pairWithAccountLogin(previewUrl, emailInput, passwordInput, deviceNameInput) },
+                            enabled = !isBusy && previewUrl.isNotBlank() && emailInput.isNotBlank() && passwordInput.isNotBlank(),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Accedi & Collega")
+                        }
+                    }
+                }
+            }
+        }
+
+        // Danger Zone: Full Remote Revocation
+        OutlinedButton(
+            onClick = { showRevokeDialog = true },
+            colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text("Revoca Token sul Server & Reset Associazione")
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
     }
 }
 

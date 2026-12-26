@@ -78,7 +78,7 @@ class SyncEngine(
     )
 
     suspend fun runFullCycle(trigger: String = "manual"): SyncOutcome = syncMutex.withLock {
-        if (!credentialStore.isPaired) {
+        if (!credentialStore.isPaired || credentialStore.isDisconnected) {
             return@withLock SyncOutcome.SKIPPED_UNPAIRED
         }
         if (credentialStore.isRevoked) {

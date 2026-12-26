@@ -41,6 +41,22 @@ class MobileAgentCoreTest {
             "https://journal.example.com/api/mobile-agent/v1",
             CredentialStore.normalizeApiBaseUrl("https://journal.example.com/api/mobile-agent/v1/"),
         )
+        assertEquals(
+            "http://192.168.33.170:8080",
+            CredentialStore.buildServerBaseUrl("http://192.168.33.170:8000", "8080"),
+        )
+        assertEquals(
+            "https://demo.journalos.local:8443",
+            CredentialStore.buildServerBaseUrl("https://demo.journalos.local", "8443"),
+        )
+        assertEquals(
+            "http://192.168.33.170" to "8000",
+            CredentialStore.splitUrlAndPort("http://192.168.33.170:8000"),
+        )
+        assertEquals(
+            "https://journal.example.com" to "",
+            CredentialStore.splitUrlAndPort("https://journal.example.com"),
+        )
     }
 
     @Test
